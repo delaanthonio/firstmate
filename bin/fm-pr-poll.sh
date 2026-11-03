@@ -1,25 +1,36 @@
 #!/usr/bin/env bash
 # Static watcher program for a validated pull request, merge request, or Gerrit
 # change poll sidecar.
-# It emits exactly one merged line for a merged change and stays silent
-# otherwise, including on every error, so a failed lookup can never be read as
-# a merge. The provider-tagged identity is data in the sidecar and is never
+# It emits exactly one merged line for a merged change. For an open GitHub PR,
+# it also emits review-comments when the set of unresolved, non-outdated threads
+# whose last comment is by someone other than the PR author changes and is not
+# empty. The sorted thread-id/last-comment-id set is saved privately beside the
+# sidecar as .pr-poll-review-notified, bound to the PR identity. An empty set
+# resets that fingerprint without waking; failed reads leave it unchanged.
+# Every error stays silent, so a failed lookup can never be read as a merge.
+# The provider-tagged identity is data in the sidecar and is never
 # interpolated into this source: these bytes are identical for every task.
 # Each provider is read through its own standard CLI, gh for GitHub, glab for
 # GitLab, gerrit-axi for Gerrit, and tea for Forgejo, so an upstream checkout
 # needs no extra tooling to follow GitHub or GitLab. The Gerrit and Forgejo
 # branches additionally need jq, which bin/fm-pr-check.sh refuses to arm those
 # watches without.
+# The watcher passes the sidecar path as an optional seventh --validated
+# argument; without a sidecar path, --validated retains merge-only behavior.
+# GraphQL and jq programs below are literal, not shell expressions.
+# shellcheck disable=SC2016
 set -u
 LC_ALL=C
 export LC_ALL
 
-if [ "$#" -eq 6 ] && [ "$1" = --validated ]; then
+data=
+if { [ "$#" -eq 6 ] || [ "$#" -eq 7 ]; } && [ "$1" = --validated ]; then
   provider=$2
   url=$3
   host=$4
   path=$5
   number=$6
+  data=${7:-}
 elif [ "$#" -eq 0 ]; then
   case "$0" in
     *.check.sh) data=${0%.check.sh}.pr-poll ;;
@@ -74,7 +85,59 @@ case "$provider" in
     esac
     [ "$url" = "https://$host/$owner/$repo/pull/$number" ] || exit 0
     state=$(GH_HOST=$host gh pr view "$url" --json state -q .state 2>/dev/null) || exit 0
-    [ "$state" = MERGED ] && printf '%s\n' merged
+    if [ "$state" = MERGED ]; then
+      printf '%s\n' merged
+      exit 0
+    fi
+    [ "$state" = OPEN ] || exit 0
+    case "$data" in *.pr-poll) ;; *) exit 0 ;; esac
+    # gh's built-in jq keeps this branch free of extra dependencies. Pagination
+    # is over threads; last:1 reads the actual final comment even on long threads.
+    # A page marker distinguishes an empty result from missing or invalid output.
+    reviews=$(GH_HOST=$host gh api graphql --paginate \
+      -f "owner=$owner" -f "repo=$repo" -F "number=$number" \
+      -f query='query($owner:String!,$repo:String!,$number:Int!,$endCursor:String){
+        repository(owner:$owner,name:$repo){pullRequest(number:$number){state author{login}
+          reviewThreads(first:100,after:$endCursor){pageInfo{hasNextPage endCursor}
+            nodes{id isResolved isOutdated comments(last:1){nodes{id author{login}}}}}}}}' \
+      --jq '
+        def nonempty_string: type == "string" and length > 0;
+        if .errors != null then error("review lookup failed") else .data.repository.pullRequest end
+        | .author.login as $author
+        | if .state == "OPEN" and ($author | nonempty_string)
+             and (.reviewThreads.nodes | type) == "array"
+             and (.reviewThreads.pageInfo.hasNextPage | type) == "boolean"
+             and (.reviewThreads.pageInfo.hasNextPage == false
+                  or (.reviewThreads.pageInfo.endCursor | nonempty_string))
+             and all(.reviewThreads.nodes[];
+               (.id | nonempty_string) and (.isResolved | type) == "boolean"
+               and (.isOutdated | type) == "boolean"
+               and (.comments.nodes | type) == "array" and (.comments.nodes | length) == 1
+               and (.comments.nodes[0].id | nonempty_string))
+          then "fm-pr-review-page-v1", (.reviewThreads.nodes[]
+            | select(.isResolved == false and .isOutdated == false)
+            | select((.comments.nodes[0].author.login | nonempty_string)
+                     and .comments.nodes[0].author.login != $author)
+            | [.id, .comments.nodes[0].id] | @json)
+          else error("invalid review record") end' 2>/dev/null) || exit 0
+    [ "${reviews%%$'\n'*}" = fm-pr-review-page-v1 ] || exit 0
+    reviews=$(printf '%s\n' "$reviews" | sort -u 2>/dev/null) || exit 0
+    notified="$data-review-notified"
+    [ ! -L "$notified" ] || exit 0
+    if [ -e "$notified" ]; then
+      [ -f "$notified" ] || exit 0
+      previous=$(cat "$notified" 2>/dev/null) || exit 0
+    else
+      previous=
+    fi
+    fingerprint=$(printf '%s\n' fm-pr-poll-review-notified-v1 "$provider" "$host" "$path" "$number" "$reviews")
+    [ "$fingerprint" != "$previous" ] || exit 0
+    staged=$(umask 077; mktemp "$(dirname -- "$data")/.fm-pr-review.XXXXXX" 2>/dev/null) || exit 0
+    trap 'rm -f -- "$staged" 2>/dev/null' EXIT
+    trap 'exit 0' HUP INT TERM
+    printf '%s\n' "$fingerprint" 2>/dev/null > "$staged" || exit 0
+    mv -f -- "$staged" "$notified" 2>/dev/null || exit 0
+    [ "$reviews" = fm-pr-review-page-v1 ] || printf '%s\n' review-comments
     ;;
   gitlab)
     [ "${#host}" -ge 1 ] && [ "${#host}" -le 253 ] || exit 0

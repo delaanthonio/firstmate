@@ -142,6 +142,21 @@ printf 'host=%s\n' "${GH_HOST:-}" >> "$FM_TEST_GH_LOG"
 printf '%s\n' "$*" >> "$FM_TEST_GH_LOG"
 case "${1:-} ${2:-}" in
   "api graphql")
+    case "$*" in
+      *reviewThreads*)
+        [ "${FM_TEST_GH_REVIEW_FAIL:-0}" = 0 ] || exit 1
+        [ -n "${FM_TEST_GH_REVIEW_PAGES:-}" ] || exit 1
+        case "$*" in *'comments(last:1)'*) ;; *) exit 2 ;; esac
+        filter=
+        while [ "$#" -gt 0 ]; do
+          case "$1" in --jq) filter=$2; shift ;; esac
+          shift
+        done
+        [ -n "$filter" ] || exit 2
+        jq -c '.[]' "$FM_TEST_GH_REVIEW_PAGES" | jq -r "$filter" || exit 1
+        exit "${FM_TEST_GH_REVIEW_RC:-0}"
+        ;;
+    esac
     printf '%s\n' \
       "state=${FM_TEST_GH_GRAPHQL_STATE:-MERGED}" \
       "merged=${FM_TEST_GH_GRAPHQL_MERGED:-true}" \
@@ -1129,6 +1144,128 @@ run_poll() {
     FM_TEST_GERRIT_AXI_LOG="$dir/gerrit-axi.log" \
     PATH="$dir/fakebin:$BASE_PATH" \
     bash "$dir/home/state/task-a.check.sh"
+}
+
+write_review_pages() { # directory nodes-jq: default one-page review response
+  jq -n "$2" | jq '[{data:{repository:{pullRequest:{state:"OPEN",author:{login:"author"},
+    reviewThreads:{nodes:.,pageInfo:{hasNextPage:false,endCursor:null}}}}}}]' > "$1/reviews.json"
+}
+
+test_static_poll_review_comments() {
+  local dir out fingerprint
+  dir=$(make_case poll-review-comments)
+  ln -s "$REAL_JQ" "$dir/fakebin/jq"
+  make_poll_fixture "$dir"
+  export FM_TEST_GH_REVIEW_PAGES="$dir/reviews.json"
+  write_review_pages "$dir" '[
+    {id:"reviewer-last",isResolved:false,isOutdated:false,comments:{nodes:[{id:"c1",author:{login:"reviewer"}}]}},
+    {id:"author-last",isResolved:false,isOutdated:false,comments:{nodes:[{id:"c2",author:{login:"author"}}]}},
+    {id:"resolved",isResolved:true,isOutdated:false,comments:{nodes:[{id:"c3",author:{login:"reviewer"}}]}},
+    {id:"outdated",isResolved:false,isOutdated:true,comments:{nodes:[{id:"c4",author:{login:"reviewer"}}]}},
+    {id:"deleted-author",isResolved:false,isOutdated:false,comments:{nodes:[{id:"c5",author:null}]}}
+  ]'
+  out=$(run_poll "$dir")
+  [ "$out" = review-comments ] || fail "reviewer-last thread did not emit a distinct review wake"
+  fingerprint=$(cat "$dir/home/state/task-a.pr-poll-review-notified")
+  [ "$(file_mode "$dir/home/state/task-a.pr-poll-review-notified")" = 600 ] || fail "review fingerprint is not private"
+  [ -z "$(run_poll "$dir")" ] || fail "unchanged reviewer-last set woke twice"
+  jq '.[0].data.repository.pullRequest.reviewThreads.nodes |= reverse' "$dir/reviews.json" > "$dir/next.json"
+  mv "$dir/next.json" "$dir/reviews.json"
+  [ -z "$(run_poll "$dir")" ] || fail "thread order changed the review fingerprint"
+  [ "$fingerprint" = "$(cat "$dir/home/state/task-a.pr-poll-review-notified")" ] || fail "reordering changed the saved fingerprint"
+
+  jq '(.[0].data.repository.pullRequest.reviewThreads.nodes[] | select(.id == "reviewer-last")
+       | .comments.nodes[0].id) = "c6"' "$dir/reviews.json" > "$dir/next.json"
+  mv "$dir/next.json" "$dir/reviews.json"
+  [ "$(run_poll "$dir")" = review-comments ] || fail "new last comment on an existing thread stayed silent"
+  [ -z "$(run_poll "$dir")" ] || fail "new last comment woke twice"
+
+  # An author reply removes the only eligible thread. Clearing the fingerprint
+  # lets the same last-comment set wake again after a thread is reopened.
+  jq '(.[0].data.repository.pullRequest.reviewThreads.nodes[] | select(.id == "reviewer-last")
+       | .comments.nodes[0].author.login) = "author"' "$dir/reviews.json" > "$dir/next.json"
+  mv "$dir/next.json" "$dir/reviews.json"
+  [ -z "$(run_poll "$dir")" ] || fail "author-last thread emitted a wake"
+  write_review_pages "$dir" '[{id:"reopened",isResolved:false,isOutdated:false,comments:{nodes:[{id:"c7",author:{login:"reviewer"}}]}}]'
+  [ "$(run_poll "$dir")" = review-comments ] || fail "new eligible thread stayed silent"
+  jq '.[0].data.repository.pullRequest.reviewThreads.nodes[0].isResolved = true' "$dir/reviews.json" > "$dir/next.json"
+  mv "$dir/next.json" "$dir/reviews.json"
+  [ -z "$(run_poll "$dir")" ] || fail "resolving the only thread emitted a wake"
+  write_review_pages "$dir" '[{id:"reopened",isResolved:false,isOutdated:false,comments:{nodes:[{id:"c7",author:{login:"reviewer"}}]}}]'
+  [ "$(run_poll "$dir")" = review-comments ] || fail "reopening a thread did not rearm its wake"
+
+  printf '%s\n' github https://github.com/o/r/pull/2 github.com o/r 2 > "$dir/home/state/task-a.pr-poll"
+  [ "$(run_poll "$dir")" = review-comments ] || fail "fingerprint from a different PR suppressed the review wake"
+  [ "$(FM_TEST_GH_STATE=MERGED run_poll "$dir")" = merged ] || fail "review threads changed the exact merge output"
+  [ -z "$(FM_TEST_GH_STATE=CLOSED run_poll "$dir")" ] || fail "closed PR emitted a review wake"
+  write_review_pages "$dir" '[]'
+  [ -z "$(run_poll "$dir")" ] || fail "empty review threads emitted a wake"
+
+  # Exercise the real watcher's validated call, including the state path handoff.
+  write_poll_meta "$dir/home/state" task-a https://github.com/o/r/pull/2
+  seed_canonical_poll "$dir" task-a https://github.com/o/r/pull/2
+  write_review_pages "$dir" '[{id:"watcher-thread",isResolved:false,isOutdated:false,comments:{nodes:[{id:"c8",author:{login:"reviewer"}}]}}]'
+  FM_TEST_GH_LOG="$dir/gh.log" run_watcher_bounded "$dir/home" "$dir/fakebin" > "$dir/watch.out" 2> "$dir/watch.err" \
+    || fail "watcher did not wake for review comments: $(cat "$dir/watch.err")"
+  grep -q 'review-comments' "$dir/watch.out" || fail "watcher did not deliver the review wake"
+  [ -f "$dir/home/state/task-a.check.sh" ] || fail "review wake retired the poll"
+  [ -z "$(run_poll "$dir")" ] || fail "watcher did not save the review fingerprint beside its sidecar"
+  unset FM_TEST_GH_REVIEW_PAGES
+  pass "static poll wakes once per changed nonempty reviewer-last set and preserves merge output"
+}
+
+test_static_poll_review_pagination_and_errors() {
+  local dir out fingerprint scenario
+  dir=$(make_case poll-review-pagination)
+  ln -s "$REAL_JQ" "$dir/fakebin/jq"
+  make_poll_fixture "$dir"
+  export FM_TEST_GH_REVIEW_PAGES="$dir/reviews.json"
+  jq -n '[range(101) | {id:("t"+tostring),isResolved:false,isOutdated:false,
+    comments:{nodes:[{id:("c"+tostring),author:{login:(if . == 100 then "reviewer" else "author" end)}}]}}]
+    | . as $nodes | [0,100] | map(. as $start | {data:{repository:{pullRequest:{state:"OPEN",author:{login:"author"},
+      reviewThreads:{nodes:$nodes[$start:($start+100)],pageInfo:{hasNextPage:($start == 0),
+        endCursor:(if $start == 0 then "next" else null end)}}}}}})' > "$dir/reviews.json"
+  out=$(FM_TEST_GH_LOG="$dir/gh.log" PATH="$dir/fakebin:$BASE_PATH" bash "$POLL" --validated \
+    github https://github.enterprise.test/o/r/pull/1 github.enterprise.test o/r 1 "$dir/home/state/task-a.pr-poll")
+  [ "$out" = review-comments ] || fail "validated poll missed reviewer-last thread on a later page"
+  grep -q '^host=github.enterprise.test$' "$dir/gh.log" || fail "review lookup lost the validated enterprise host"
+  grep -q -- '--paginate' "$dir/gh.log" || fail "review lookup did not request pagination"
+  [ -z "$(run_poll "$dir")" ] && fail "different host did not rearm the review fingerprint"
+  fingerprint=$(cat "$dir/home/state/task-a.pr-poll-review-notified")
+  [ -z "$(FM_TEST_GH_REVIEW_FAIL=1 run_poll "$dir")" ] || fail "failed GraphQL lookup emitted a wake"
+  [ "$fingerprint" = "$(cat "$dir/home/state/task-a.pr-poll-review-notified")" ] || fail "failed lookup changed fingerprint"
+  cp "$dir/reviews.json" "$dir/valid.json"
+  for scenario in errors null-pr missing-nodes invalid-bool missing-comment missing-author; do
+    case "$scenario" in
+      errors) jq '.[1].errors = [{message:"partial read"}]' "$dir/valid.json" > "$dir/reviews.json" ;;
+      null-pr) jq '.[1].data.repository.pullRequest = null' "$dir/valid.json" > "$dir/reviews.json" ;;
+      missing-nodes) jq 'del(.[1].data.repository.pullRequest.reviewThreads.nodes)' "$dir/valid.json" > "$dir/reviews.json" ;;
+      invalid-bool) jq '.[1].data.repository.pullRequest.reviewThreads.nodes[0].isResolved = "false"' "$dir/valid.json" > "$dir/reviews.json" ;;
+      missing-comment) jq '.[1].data.repository.pullRequest.reviewThreads.nodes[0].comments.nodes = []' "$dir/valid.json" > "$dir/reviews.json" ;;
+      missing-author) jq '.[1].data.repository.pullRequest.author = null' "$dir/valid.json" > "$dir/reviews.json" ;;
+    esac
+    out=$(run_poll "$dir")
+    [ -z "$out" ] || fail "$scenario review response emitted a wake"
+    [ "$fingerprint" = "$(cat "$dir/home/state/task-a.pr-poll-review-notified")" ] || fail "$scenario response changed fingerprint"
+  done
+  cp "$dir/valid.json" "$dir/reviews.json"
+  [ -z "$(FM_TEST_GH_REVIEW_RC=1 run_poll "$dir")" ] || fail "failed pagination with partial output emitted a wake"
+  [ -z "$(FM_TEST_GH_LOG="$dir/gh.log" PATH="$dir/fakebin:$BASE_PATH" bash "$POLL" --validated \
+    github https://github.com/o/r/pull/1 github.com o/r 1)" ] || fail "stateless validated invocation emitted review output"
+  rm "$dir/home/state/task-a.pr-poll-review-notified"
+  printf 'outside sentinel\n' > "$dir/sentinel"
+  ln -s "$dir/sentinel" "$dir/home/state/task-a.pr-poll-review-notified"
+  [ -z "$(run_poll "$dir")" ] || fail "unsafe fingerprint destination emitted a wake"
+  [ "$(cat "$dir/sentinel")" = 'outside sentinel' ] || fail "review fingerprint overwrote a symlink target"
+  rm "$dir/home/state/task-a.pr-poll-review-notified"
+  mkdir "$dir/home/state/task-a.pr-poll-review-notified"
+  [ -z "$(run_poll "$dir")" ] || fail "directory fingerprint destination emitted a wake"
+  rmdir "$dir/home/state/task-a.pr-poll-review-notified"
+  printf '#!/usr/bin/env bash\nexit 1\n' > "$dir/fakebin/mktemp"
+  chmod +x "$dir/fakebin/mktemp"
+  [ -z "$(run_poll "$dir")" ] || fail "fingerprint publication failure emitted a wake"
+  unset FM_TEST_GH_REVIEW_PAGES
+  pass "review polling covers later pages, enterprise hosts, silent errors and unsafe state"
 }
 
 test_static_poll_contract() {
@@ -3799,6 +3936,8 @@ SH
   pass "device re-record publication waits without rewriting its registration"
 }
 
+test_static_poll_review_comments
+test_static_poll_review_pagination_and_errors
 test_parser_matrix
 test_github_enterprise_config_resolution
 test_github_enterprise_hosts
