@@ -28,6 +28,15 @@
 # scout work, including records not yet reconciled after an endpoint died).
 # secondmates counts persistent secondmates separately; they hold no lane.
 #
+# After the first line, the summary shows each project's repo-copy pool
+# availability: the project's pre-warmed Treehouse repo-copy slots, read
+# read-only from the project clone with `treehouse status --json` (the same
+# working directory a spawn takes a slot from), one line per project:
+#   Repo copies (<project>): <N> in use, <M> available.
+# Only a slot whose status is exactly "available" counts as available; in use,
+# leased, and this copy itself all count as in use. A project with no pool, a
+# missing treehouse or jq, an unreadable answer, or a hit bound prints no line.
+#
 # target is the cap from config/lane-capacity. Absent means no target, so
 # free_lanes=unknown reason=no-target and the counts are still printed. A
 # malformed file reports target=invalid reason=invalid-target, names the
@@ -78,6 +87,9 @@
 #   lanes {count, pr_ready (records with a pr= line), ids},
 #   cap {target (number or null), status ok|none|invalid},
 #   projects (clone directory names under projects/),
+#   repo_pool [{project, in_use, available}] (each project's repo-copy pool
+#     slots by availability, in the report's sense above; empty when treehouse
+#     or jq is missing, no project has a pool, or no pool could be read),
 #   pressure {level ok|warn|critical|unknown, why[], basis beat|probe|none,
 #     beat_age_s, avail_gb, total_gb, runq_per_core (probe basis: load1 over
 #     cores), swap_rate_pps_1m, mem_stall_pct, load1, on_battery,
@@ -132,6 +144,7 @@ MEM_FREE_MIN_PCT=10
 DISK_FREE_MIN_MB=5120
 LANE_FOOTPRINT_GB=1
 QUOTA_TIMEOUT=5
+POOL_TIMEOUT=5
 BOOTS_KEPT=10
 
 mode=report
@@ -558,6 +571,43 @@ if [ "$mode" = admit ]; then
   exit 75
 fi
 
+# --- repo-copy pool ---------------------------------------------------------
+# Each project clone under projects/ may have a Treehouse pool of pre-warmed
+# repo copies a fresh worker takes its worktree from. `treehouse status --json`
+# run from the clone is a read-only report of that pool; only a slot whose
+# status is exactly "available" counts as available, everything else - in use,
+# leased, this copy itself - counts as in use. A missing tool, an unreadable
+# answer, or a hit bound leaves that project out of both report and document.
+repo_pool_json='[]'
+pool_lines=
+if [ "$have_jq" -eq 1 ] && command -v treehouse >/dev/null 2>&1; then
+  # shellcheck source=bin/fm-timeout-lib.sh
+  . "$SCRIPT_DIR/fm-timeout-lib.sh"
+  pool_entries=
+  for p in "$PROJECTS"/*/; do
+    [ -d "$p" ] || continue
+    pname=$(basename "$p")
+    pstatus=$( (cd "$p" && fm_run_timed "$POOL_TIMEOUT" treehouse status --json) 2>/dev/null ) || pstatus=
+    [ -n "$pstatus" ] || continue
+    entry=$(printf '%s' "$pstatus" | jq -c --arg p "$pname" '
+      if type == "array" and length > 0 then
+        {project: $p,
+         in_use: ([.[] | select(.status != "available")] | length),
+         available: ([.[] | select(.status == "available")] | length)}
+      else empty end' 2>/dev/null) || entry=
+    [ -n "$entry" ] || continue
+    pin=$(printf '%s' "$entry" | jq -r '.in_use')
+    pavail=$(printf '%s' "$entry" | jq -r '.available')
+    pool_lines="${pool_lines}Repo copies ($pname): $pin in use, $pavail available.
+"
+    pool_entries="$pool_entries$entry
+"
+  done
+  if [ -n "$pool_entries" ]; then
+    repo_pool_json=$(printf '%s' "$pool_entries" | jq -s '.' 2>/dev/null) || repo_pool_json='[]'
+  fi
+fi
+
 # --- report -----------------------------------------------------------------
 if [ "$mode" = report ]; then
   printf 'capacity: free_lanes=%s reason=%s lanes=%s target=%s secondmates=%s load1=%s cores=%s mem_free_pct=%s disk_free_mb=%s\n' \
@@ -569,6 +619,7 @@ if [ "$mode" = report ]; then
     *) echo "Lanes: $lanes running of $target target, $free_lanes open." ;;
   esac
   [ "$secondmates" -eq 0 ] || echo "Secondmates: $secondmates (hold no lane)."
+  printf '%s' "$pool_lines"
   mem_text="${mem_free_pct}%"; [ "$mem_free_pct" != unknown ] || mem_text=unknown
   disk_text="$disk_free_mb MB"; [ "$disk_free_mb" != unknown ] || disk_text=unknown
   echo "Host: load $load1 on $cores cores, memory free $mem_text, disk free $disk_text."
@@ -677,6 +728,7 @@ doc=$(jq -n \
   --argjson now "$now" --arg home "$home" --arg machine "$machine" \
   --arg lanes "$lanes" --arg pr_ready "$pr_ready" --arg lane_ids "$lane_ids" \
   --arg target "$target" --arg cap_status "$cap_status" --arg projects "$project_names" \
+  --argjson repo_pool "$repo_pool_json" \
   --arg level "$level" --arg why "$pub_why" --arg basis "$basis" --arg beat_age "$beat_age_s" \
   --arg avail "$avail_gb" --arg total "$total_gb" --arg runq "$runq_per_core" \
   --arg swap "$swap_rate" --arg stall "$mem_stall" --arg load1 "$p_load1" \
@@ -693,6 +745,7 @@ doc=$(jq -n \
    lanes: {count: ($lanes | tonumber), pr_ready: ($pr_ready | tonumber), ids: ($lane_ids | lines)},
    cap: {target: (if $cap_status == "ok" then ($target | tonumber) else null end), status: $cap_status},
    projects: ($projects | lines),
+   repo_pool: $repo_pool,
    pressure: {level: $level, why: ($why | lines), basis: $basis, beat_age_s: ($beat_age | num),
      avail_gb: ($avail | num), total_gb: ($total | num), runq_per_core: ($runq | num),
      swap_rate_pps_1m: ($swap | num), mem_stall_pct: ($stall | num), load1: ($load1 | num),

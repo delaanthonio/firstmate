@@ -42,13 +42,16 @@
 #     shared project lock path (fm_treehouse_project_lock_path), which is keyed
 #     by the project's resolved origin, so workers in any clone of that origin
 #     are counted, and
-#   - has no recorded PR handoff: the pr= line bin/fm-pr-check.sh records when a
-#     worker's PR is ready, after which the worker waits on review or merge and
-#     no longer uses local resources.
-# A place therefore frees when a PR-based ship records its ready PR, or when any
-# task is cleaned up and its record removed. A local-only ship and a scout have
-# no recorded handoff and hold their place until cleanup. A worker that is
-# steered back into work after its PR handoff is not counted again.
+#   - is still working: it has no recorded handoff line. The handoff lines are
+#     the pr= line bin/fm-pr-check.sh records when a worker's PR is ready, and
+#     the local_done_head= line fm-dod-lib.sh latches when a local-only ship's
+#     done report is accepted, after which the worker only waits on review, the
+#     captain's merge word, or cleanup and no longer uses local resources.
+# A place therefore frees when a PR-based ship records its ready PR, when a
+# local-only ship's done report is accepted and its done head latched, or when
+# any task is cleaned up and its record removed. A scout has no recorded
+# handoff and holds its place until cleanup. A worker that is steered back into
+# work after its handoff line is recorded is not counted again.
 # The declaration is matched by the spawning clone's directory name, so clones
 # of one origin share the cap only when they use that same directory name. A
 # clone of that origin under a different directory name finds no declaration
@@ -201,6 +204,7 @@ fm_project_capacity_occupants() {  # <project-lock> <project-dir> <first-state> 
       kind=$(fm_meta_get "$meta" kind)
       [ "$kind" != secondmate ] || continue
       [ -z "$(fm_meta_get "$meta" pr)" ] || continue
+      [ -z "$(fm_meta_get "$meta" local_done_head)" ] || continue
       project=$(fm_meta_get "$meta" project)
       [ -n "$project" ] || continue
       lock=

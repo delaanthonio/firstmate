@@ -106,6 +106,53 @@ test_target_yields_open_lanes_and_full() {
   pass "a target yields open lanes, full, and never a negative count"
 }
 
+test_repo_pool_shows_in_use_and_available() {
+  local home fakebin out doc
+  home=$(make_home pool 1 0)
+  mkdir -p "$home/projects/pool-proj" "$home/projects/bare-proj"
+  fakebin=$(make_probes "$TMP_ROOT/p-pool" 0.50 60 8 20971520)
+  cat > "$fakebin/treehouse" <<'SH'
+#!/usr/bin/env bash
+case "$PWD" in
+  */pool-proj) printf '%s\n' '[{"name":"1","status":"in-use"},{"name":"2","status":"available"},{"name":"3","status":"leased"}]' ;;
+  *) printf '%s\n' '[]' ;;
+esac
+SH
+  chmod +x "$fakebin/treehouse"
+  out=$(run_capacity_jq "$home" "$fakebin")
+  assert_contains "$out" 'Repo copies (pool-proj): 2 in use, 1 available.' \
+    "the report must show a pool project's in-use versus available slots"
+  assert_not_contains "$out" 'Repo copies (bare-proj)' "a project with no pool must print no line"
+  doc=$(capacity_doc "$home" "$fakebin")
+  assert_equals 'pool-proj|2|1' \
+    "$(printf '%s\n' "$doc" | jq -r '.repo_pool[0] | "\(.project)|\(.in_use)|\(.available)"')" \
+    "the document must carry the pool counts"
+  pass "each project's repo-copy pool appears as in use versus available"
+}
+
+test_repo_pool_missing_or_unreadable_prints_nothing() {
+  local home fakebin jqbin out doc rc
+  home=$(make_home pool-missing 1 0)
+  mkdir -p "$home/projects/pool-proj"
+  fakebin=$(make_probes "$TMP_ROOT/p-pool-missing" 0.50 60 8 20971520)
+  # jq reachable, treehouse not: no pool line, an empty pool list, exit 0.
+  jqbin=$(fm_fakebin "$TMP_ROOT/p-pool-missing-jq")
+  command -v jq >/dev/null 2>&1 && ln -s "$(command -v jq)" "$jqbin/jq"
+  rc=0
+  out=$(PATH="$fakebin:$jqbin:$BASE_PATH" FM_HOME="$home" "$CAPACITY" 2>&1) || rc=$?
+  expect_code 0 "$rc" "a missing treehouse keeps the report healthy"
+  assert_not_contains "$out" 'Repo copies' "a missing treehouse must print no pool line"
+  doc=$(PATH="$fakebin:$jqbin:$BASE_PATH" FM_HOME="$home" "$CAPACITY" --json 2>/dev/null)
+  assert_equals '[]' "$(printf '%s\n' "$doc" | jq -c '.repo_pool')" \
+    "a missing treehouse must publish an empty pool list"
+  # An unreadable pool answer is skipped, never guessed.
+  printf '#!/usr/bin/env bash\necho "not json at all"\n' > "$fakebin/treehouse"
+  chmod +x "$fakebin/treehouse"
+  out=$(run_capacity_jq "$home" "$fakebin")
+  assert_not_contains "$out" 'Repo copies' "an unreadable pool answer must print no line"
+  pass "a missing or unreadable pool source stays silent instead of guessing"
+}
+
 test_host_constraints_close_lanes() {
   local home fakebin out
   home=$(make_home constrained 1 0)
@@ -567,6 +614,8 @@ test_watcher_publishes_only_when_opted_in() {
 test_no_target_prints_counts_only
 test_no_target_never_prints_constrained_line
 test_target_yields_open_lanes_and_full
+test_repo_pool_shows_in_use_and_available
+test_repo_pool_missing_or_unreadable_prints_nothing
 test_host_constraints_close_lanes
 test_unavailable_probes_degrade
 test_invalid_target_is_reported

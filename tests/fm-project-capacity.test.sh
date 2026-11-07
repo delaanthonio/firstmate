@@ -392,6 +392,29 @@ test_release_frees_a_place() {
   pass "a recorded PR handoff or a cleanup each frees exactly one place"
 }
 
+# A finished local-only ship waits only on the captain's merge word, so its
+# latched local_done_head= frees the place a still-working worker holds.
+test_finished_local_only_ship_holds_no_place() {
+  local case_dir home out rc=0
+  case_dir=$(make_case local-done task-c)
+  home="$case_dir/home"
+  declare_capacity "$home" "project 1"
+  write_live "$home" ready-a "$case_dir/project"
+  sed -i.bak 's/^mode=no-mistakes$/mode=local-only/' "$home/state/ready-a.meta" &&
+    rm -f "$home/state/ready-a.meta.bak"
+  out=$(spawn_ship "$case_dir" task-c "$case_dir/unused") || rc=$?
+  expect_code "$DEFER_EXIT" "$rc" "a working local-only ship held no place: $out"
+  assert_contains "$out" "1 already hold a place (ready-a)" "the working ship was not counted"
+  # The done head fm-dod-lib.sh latches when the done report is accepted.
+  printf 'local_done_head=%s\n' 0123456789abcdef0123456789abcdef01234567 \
+    >> "$home/state/ready-a.meta"
+  rc=0
+  out=$(spawn_ship "$case_dir" task-c) || rc=$?
+  expect_code 0 "$rc" "a finished local-only ship still held its place: $out"
+  assert_contains "$out" "spawned task-c" "the freed place did not admit the worker"
+  pass "a local-only ship with a latched done head holds no project capacity place"
+}
+
 # Only workers on the same project identity hold places: a secondmate record, a
 # record for another project, and a scout on another project are ignored, while
 # a scout and a legacy record without kind= on this project count.
@@ -663,6 +686,7 @@ test_spaced_project_name_is_declared
 test_hash_prefixed_project_name_is_declared
 test_symlinked_home_counts_each_worker_once
 test_release_frees_a_place
+test_finished_local_only_ship_holds_no_place
 test_restart_does_not_count_its_own_record
 test_occupancy_counts_only_this_projects_workers
 test_capacity_is_shared_by_every_local_home
