@@ -788,6 +788,8 @@ The flag is a home-local preference and is not inherited by secondmate homes.
 
 The optional local, gitignored `config/pr-health-monitor` presence flag opts this home into a mechanical monitor of the pull requests it owns.
 With the flag present, session start arms `state/pr-health.check.sh`, and the watcher's check sweep then prints one wake line for each new condition on an owned PR: a definite merge conflict or a failing required check.
+The first pass that finds an owned PR merged instead reports the canonical merge outcome for each owning task, exactly like the per-task merged-PR poll, so the landing wake queues the task cleanup even when no merge poll was armed.
+The first pass that finds a PR the home recorded as ready closed without merging prints a one-time note; an earlier close is the worker's own rework and stays silent.
 When no reported check is marked required, a failing reported check still counts, matching `bin/fm-pr-state.sh` for unprotected stacked bases.
 When a required check has reported, optional failures do not notify.
 A conflict is reported once per latest commit, and a failing check once per latest commit and check name, so a check that newly fails at an already reported commit wakes once more while an already reported check never repeats.

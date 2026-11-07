@@ -756,6 +756,83 @@ SH
   pass 'final contributions are not enrolled on a poll'
 }
 
+merge_landed_rows() { # home task url -> matching durable wake rows
+  [ -f "$1/state/.wake-queue" ] || { printf '0\n'; return 0; }
+  awk -F '\t' -v key="merged-$2-$3" '$3 == "check" && $4 == key { n++ } END { print n + 0 }' "$1/state/.wake-queue" 2>/dev/null
+}
+
+test_external_merge_wakes_through_the_canonical_outcome() {
+  local home
+  home=$(new_home external-merge)
+  # No per-task merge poll exists: the captain merged before any ready report.
+  task "$home" early pr=https://github.com/o/r/pull/12
+  pr "$home" 12 "$HEAD_A" "$BASE_1" false false
+  set_pr "$home" 12 '.state = "merged"'
+  arm "$home"
+  expect_silent "$home" 'a merge reported by the outcome wake must not print a second note'
+  [ "$(merge_landed_rows "$home" early https://github.com/o/r/pull/12)" = 1 ] \
+    || fail "the canonical merge outcome must queue exactly one wake: $(cat "$home/state/.wake-queue" 2>/dev/null)"
+  grep -q 'merge landed: early https://github.com/o/r/pull/12 external$' "$home/state/.wake-queue" \
+    || fail "the outcome must name the task and the external label: $(cat "$home/state/.wake-queue" 2>/dev/null)"
+  [ -f "$home/state/early.pr-poll-merge-notified" ] || fail 'the outcome was not deduplicated for later passes'
+  expect_silent "$home" 'a second pass must not repeat the outcome'
+  [ "$(merge_landed_rows "$home" early https://github.com/o/r/pull/12)" = 1 ] \
+    || fail 'a second pass queued the outcome again'
+  pass 'a merge detected without a per-task poll queues the canonical cleanup wake once'
+}
+
+test_external_merge_consumes_a_matching_merge_word_record() {
+  local home
+  home=$(new_home merge-word)
+  task "$home" ready1 pr=https://github.com/o/r/pull/60
+  pr "$home" 60 "$HEAD_A" "$BASE_1" false false
+  set_pr "$home" 60 '.state = "merged"'
+  { printf '%s\n' fm-merge-authority-v1 github github.com o/r 60 attended; } > "$home/state/ready1.merge-authority"
+  chmod 600 "$home/state/ready1.merge-authority"
+  # A record for another PR must never be consumed by this merge.
+  { printf '%s\n' fm-merge-authority-v1 github github.com o/r 61 attended; } > "$home/state/other.merge-authority"
+  chmod 600 "$home/state/other.merge-authority"
+  arm "$home"
+  expect_silent "$home" 'the outcome wake carries the note'
+  [ ! -e "$home/state/ready1.merge-authority" ] || fail 'a matching merge-word record survived the detection'
+  [ -f "$home/state/other.merge-authority" ] || fail 'a merge-word record for another PR was consumed'
+  grep -Eq 'merge landed: ready1 https://github.com/o/r/pull/60$' "$home/state/.wake-queue" \
+    || fail "the outcome must keep the recorded authority (attended stays untagged): $(cat "$home/state/.wake-queue" 2>/dev/null)"
+  pass 'the pass that detects an external merge retires only the matching merge-word record'
+}
+
+test_unresolved_merge_marker_defers_to_reconciliation() {
+  local home
+  home=$(new_home unresolved)
+  task "$home" stack1 pr=https://github.com/o/r/pull/60
+  pr "$home" 60 "$HEAD_A" "$BASE_1" false false
+  set_pr "$home" 60 '.state = "merged"'
+  { printf '%s\n' accepted-uncertain github github.com o/r 60; } > "$home/state/stack1.merge-unresolved"
+  chmod 600 "$home/state/stack1.merge-unresolved"
+  arm "$home"
+  expect_silent "$home" 'an unresolved marker must stay silent here'
+  [ "$(merge_landed_rows "$home" stack1 https://github.com/o/r/pull/60)" = 0 ] \
+    || fail 'an uncertain merge was published as landed'
+  [ -f "$home/state/stack1.merge-unresolved" ] || fail 'the unresolved marker was consumed by the health pass'
+  pass 'a matching unresolved-merge marker leaves the outcome to firstmate reconciliation'
+}
+
+test_closed_ready_pr_wakes_once() {
+  local home
+  home=$(new_home closed-ready)
+  task "$home" ready1 pr=https://github.com/o/r/pull/60
+  pr "$home" 60 "$HEAD_A" "$BASE_1" true false
+  arm "$home"
+  expect_silent "$home" 'the open PR is quiet'
+  set_pr "$home" 60 '.state = "closed"'
+  expect_one "$home" '^pr-health: https://github.com/o/r/pull/60 was closed without merging \(task ready1\)$' \
+    'a ready PR closed elsewhere must wake once'
+  [ "$(merge_landed_rows "$home" ready1 https://github.com/o/r/pull/60)" = 0 ] \
+    || fail 'a closed PR was recorded as a landed merge'
+  expect_silent "$home" 'a closed PR is final and must not wake again'
+  pass 'a ready PR closed without merging wakes once and then goes final'
+}
+
 failures=0
 for test_name in test_failed_check_is_not_accepted_as_silent test_reads_are_bound_to_github_com \
   test_unknown_then_dirty_wakes_once test_dirty_again_at_same_commits_is_silent \
@@ -772,7 +849,11 @@ for test_name in test_failed_check_is_not_accepted_as_silent test_reads_are_boun
   test_watcher_surfaces_one_wake test_failure_once_per_latest_commit_after_cleanup \
   test_all_owned_pr_reads_start_in_one_wave test_checks_on_later_pages \
   test_unsupported_provider_has_no_github_reads test_final_contributions_are_not_enrolled_again \
-  test_branch_discovery_checks_exact_publishing_head test_cached_branch_revalidates_publishing_identity; do
+  test_branch_discovery_checks_exact_publishing_head test_cached_branch_revalidates_publishing_identity \
+  test_external_merge_wakes_through_the_canonical_outcome \
+  test_external_merge_consumes_a_matching_merge_word_record \
+  test_unresolved_merge_marker_defers_to_reconciliation \
+  test_closed_ready_pr_wakes_once; do
   ( "$test_name" ) || failures=$((failures + 1))
 done
 [ "$failures" -eq 0 ] || fail "$failures PR health regressions"

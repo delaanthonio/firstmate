@@ -37,7 +37,20 @@
 # and check name: a check that newly fails at an already reported commit wakes
 # once more, a name already reported there never repeats, and the line names
 # only the newly failing checks. The two conditions have independent histories.
-# A merged or closed PR is final and never read again. A failed or timed-out
+# A final transition is a tracked PR the forge first reports as merged or as
+# closed without merging. The first pass that sees one runs the same
+# transaction as the per-task merged-PR poll (bin/fm-watch.sh's merged branch):
+# an owning task with a matching unresolved-merge marker is left to firstmate
+# reconciliation, otherwise the canonical merge outcome is reported through
+# fm_merge_outcome_report (origin poll; the persisted merge-word record decides
+# the authority label and is retired when it matches), so the durable
+# "merge landed" wake queues the task cleanup whether or not a per-task poll
+# was armed, and the pass itself prints nothing for a merge. A PR closed
+# without merging prints its one-time note only when an owning task had
+# recorded it ready (its meta pr= is the URL): before any ready report a
+# worker closing its own PR is rework the worker reports itself, and a
+# replacement PR on the same branch takes over silently. Either way the
+# fingerprint goes final and the PR is never read again. A failed or timed-out
 # read, or a latest commit that differs between the two reads, leaves the PR's
 # fingerprint untouched and prints nothing; fm-contributions.sh reports forge
 # outages for the same URLs. Forge reads stop FM_CHECK_TIMEOUT (default 30)
@@ -67,6 +80,10 @@ export FM_HOME FM_STATE_OVERRIDE="$STATE" FM_DATA_OVERRIDE="$DATA"
 . "$SCRIPT_DIR/fm-pr-lib.sh"
 # shellcheck source=bin/fm-timeout-lib.sh
 . "$SCRIPT_DIR/fm-timeout-lib.sh"
+# shellcheck source=bin/fm-merge-authority-lib.sh
+. "$SCRIPT_DIR/fm-merge-authority-lib.sh"
+# shellcheck source=bin/fm-merge-outcome-lib.sh
+. "$SCRIPT_DIR/fm-merge-outcome-lib.sh"
 
 fail() { printf 'fm-pr-health: %s\n' "$*" >&2; exit 1; }
 usage() { sed -n '2,/^set -eu$/s/^# \{0,1\}//p' "$0"; }
@@ -130,7 +147,13 @@ statusCheckRollup{contexts(first:100,after:$endCursor){pageInfo{hasNextPage endC
 STEP='
   $rest[0] as $r | ($gql[0].data.repository.pullRequest // null) as $g
   | ($prev[0] // {}) as $p
-  | if $r.merged_at != null or $r.state == "closed" then {fp:($p + {final:true}),lines:[]}
+  | if $r.merged_at != null or $r.state == "closed" then
+      ($p.final // false) as $already
+      | ($r.merged_at != null) as $merged
+      | {fp:($p + {final:true}),
+         event:(if $already then "" elif $merged then "merged" else "closed" end),
+         lines:(if $already then [] else
+           ["pr-health: \($url) \(if $merged then "was merged" else "was closed without merging" end) (task \($tasks | join(", ")))"] end)}
     elif $g == null or $g.headRefOid != $r.head.sha then null
     else
       $r.head.sha as $head
@@ -247,8 +270,51 @@ enroll_new() { # deadline : enroll recorded and branch PRs not yet durably owned
   done < <(sort -u "$TMP/enroll.tsv")
 }
 
+owning_tasks() { # url -> task ids, one per line
+  jq -r --arg url "$1" '[.[] | select(.url == $url) | .tasks[]] | unique | .[]' "$TMP/owned.json"
+}
+
+report_final_merge() { # url -> 0 when every owning task's merge outcome is durably recorded
+  local url=$1 id provider host path number
+  fm_pr_url_parse "$url" || return 1
+  provider=$FM_PR_PROVIDER
+  host=$FM_PR_HOST
+  path=$FM_PR_PATH
+  number=$FM_PR_NUMBER
+  [ -n "$(owning_tasks "$url")" ] || return 1
+  while IFS= read -r id; do
+    if fm_merge_unresolved_matches "$STATE" "$id" "$provider" "$host" "$path" "$number"; then
+      # Firstmate reconciliation owns this merge through its unresolved-merge
+      # wake; no landed outcome may be published under an external label.
+      continue
+    fi
+    fm_merge_authority_read "$STATE" "$id" "$provider" "$host" "$path" "$number" || true
+    fm_merge_outcome_report "$FM_HOME" "$STATE" "$id" "$url" poll \
+      "$FM_MERGE_AUTHORITY" || return 1
+    if [ -n "$FM_MERGE_AUTHORITY_RECORD_IDENTITY" ] \
+      && ! fm_merge_authority_remove_if_matches "$STATE" "$id" \
+        "$provider" "$host" "$path" "$number" "$FM_MERGE_AUTHORITY" \
+        "$FM_MERGE_AUTHORITY_RECORD_IDENTITY"; then
+      return 1
+    fi
+  done <<EOF
+$(owning_tasks "$url")
+EOF
+}
+
+recorded_ready() { # url -> 0 when an owning task's meta records this PR as ready
+  local url=$1 id
+  while IFS= read -r id; do
+    [ -f "$STATE/$id.meta" ] || continue
+    [ "$(meta_value "$STATE/$id.meta" pr)" = "$url" ] && return 0
+  done <<EOF
+$(owning_tasks "$url")
+EOF
+  return 1
+}
+
 poll() {
-  local deadline timeout url step pid index=0 read_dir
+  local deadline timeout url step event pid index=0 read_dir
   local pids=()
   flag_on || exit 0
   [ -d "$STATE" ] && [ ! -L "$STATE" ] || fail 'state directory unavailable'
@@ -309,6 +375,17 @@ poll() {
       "include \"fm-contributions\"; $STEP" > "$TMP/step.json" 2>/dev/null || continue
     step=$(cat "$TMP/step.json")
     [ "$step" != null ] || continue
+    event=$(jq -r '.event // ""' "$TMP/step.json")
+    if [ "$event" = merged ] && report_final_merge "$url"; then
+      # The canonical "merge landed" wake is the note; a printed line would
+      # only duplicate it. On any report failure the line below stays as the
+      # fallback, so the merge can never fall silent.
+      jq '{fp, lines: []}' "$TMP/step.json" > "$TMP/step-cut.json" \
+        && mv "$TMP/step-cut.json" "$TMP/step.json"
+    elif [ "$event" = closed ] && ! recorded_ready "$url"; then
+      jq '{fp, lines: []}' "$TMP/step.json" > "$TMP/step-cut.json" \
+        && mv "$TMP/step-cut.json" "$TMP/step.json"
+    fi
     jq -r '.lines[]' "$TMP/step.json"
     jq --arg url "$url" --slurpfile step "$TMP/step.json" '.prs[$url] = $step[0].fp' "$TMP/health.json" > "$TMP/next.json"
     if ! cmp -s "$TMP/next.json" "$TMP/health.json"; then
