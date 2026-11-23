@@ -5,6 +5,12 @@
 # scout tasks before reporting success (secondmates and forge-only orphans
 # transition none, since they are not backlog items), then refresh/prune the project's
 # clone for PR-based ship tasks.
+# After the task record is removed, teardown shuts down and deletes exactly the
+# Simulators recorded in state/<id>.simulators (bin/fm-sim-lib.sh owns that
+# ownership model), whatever other tasks are live, then removes that record.
+# A device that survives is named in a warning and does not fail teardown; an
+# unreadable record, or a host without xcrun or jq, keeps the record and touches
+# nothing. No unrecorded device is touched on that path.
 # After successful local cleanup on macOS, best-effort shutdown of booted iOS
 # Simulators runs only when every registered local home's task set is empty.
 # Any remaining record (including a finished or uncertain worker) defers it:
@@ -572,6 +578,8 @@ fm_backlog_directory_present "$STATE" "state directory" || {
 # leases).
 # shellcheck source=bin/fm-lease-lib.sh
 . "$SCRIPT_DIR/fm-lease-lib.sh"
+# shellcheck source=bin/fm-sim-lib.sh
+. "$SCRIPT_DIR/fm-sim-lib.sh"
 # Role partition: forced teardown discards work, and the supervision branch
 # never discards anything - only an ordinary landed-work teardown is branch
 # territory (contract: bin/fm-lease-lib.sh).
@@ -2577,6 +2585,28 @@ collect_local_firstmate_states() {
   TREEHOUSE_OWNER_STATES=("${FM_LOCAL_FIRSTMATE_STATES[@]}")
 }
 
+teardown_retire_task_simulators() {
+  local record udids
+  [ -d "$STATE" ] || return 0
+  record=$(fm_sim_record_path "$STATE" "$ID")
+  [ -e "$record" ] || [ -L "$record" ] || return 0
+  if ! udids=$(fm_sim_recorded_udids "$STATE" "$ID"); then
+    echo "warning: $record is not a readable Simulator record; no Simulator was touched and the record is retained" >&2
+    return 0
+  fi
+  if [ -n "$udids" ]; then
+    if ! command -v xcrun > /dev/null 2>&1 || ! command -v jq > /dev/null 2>&1; then
+      echo "warning: xcrun or jq is unavailable, so $ID's recorded Simulators were not deleted; record retained at $record" >&2
+      return 0
+    fi
+    # shellcheck disable=SC2086 # Validated UDIDs, one word each.
+    if ! fm_sim_retire_devices $udids; then
+      echo "warning: some of $ID's recorded Simulators could not be deleted ($(printf '%s\n' "$udids" | paste -sd ' ' -)); delete them with xcrun simctl delete <udid>" >&2
+    fi
+  fi
+  rm -f -- "$record"
+}
+
 # A subshell keeps the sweep's locks and EXIT handler separate from teardown's.
 teardown_shutdown_idle_simulators() (
   local state lock meta devices udid
@@ -4427,6 +4457,7 @@ fi
 if [ -d "$STATE" ]; then
   "$SCRIPT_DIR/fm-home-summary-refresh.sh" --best-effort || true
 fi
+teardown_retire_task_simulators
 if [ "$TEARDOWN_POOL_SLOT_LOST" = 0 ]; then
   teardown_shutdown_idle_simulators || true
 fi

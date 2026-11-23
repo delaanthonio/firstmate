@@ -112,7 +112,9 @@
 # disagrees, so an adjusted brief and the recorded task metadata cannot drift
 # apart.
 # Ship briefs begin with a worktree-isolation assertion before the branch step.
-# Ship workers must shut down the exact iOS Simulators they boot before reporting done.
+# Ship workers create their one task-owned iOS Simulator through bin/fm-sim.sh,
+# never install Simulator runtimes, and shut down the exact devices they boot
+# before reporting done.
 # Both crewmate scaffolds carry one shared rule against administering the
 # infrastructure every lane shares - the no-mistakes daemon and the worktree pool
 # their own slot came from - so ship and scout cannot drift apart. A secondmate
@@ -826,7 +828,9 @@ $ASK_USER_BLOCK
 $SHARED_INFRA_RULE
 $SHARED_NO_CD_RULE
 
-9. If you boot an iOS Simulator (via \`xcrun simctl boot\`, Expo/Xcode, or browser/simulator demos), shut down each device you booted with \`xcrun simctl shutdown <udid>\` before reporting done, even on failure.
+9. If you need an iOS Simulator (for \`xcrun simctl\`, Expo/Xcode, or browser/simulator demos), never boot a shared or default device: run \`FM_HOME=$(shell_quote "$FM_HOME") $(shell_quote "$FM_ROOT/bin/fm-sim.sh") create $(shell_quote "$ID")\`, which creates, records, and boots this task's one device on an already-installed iOS runtime and prints its UDID, and target only that UDID; reuse it rather than creating more (the same command with \`list\` in place of \`create\` prints it).
+   Never install Simulator runtimes or platforms (\`xcodebuild -downloadPlatform\` or \`-downloadAllPlatforms\`, \`xcrun simctl runtime add\`, Xcode component downloads) and never create other devices; if the needed runtime is not installed, report \`blocked\`.
+   Shut down each device you booted with \`xcrun simctl shutdown <udid>\` before reporting done, even on failure; cleanup deletes this task's recorded devices.
 
 $WAIT_BLOCK$INBOX_SECTION
 

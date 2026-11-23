@@ -91,6 +91,21 @@ printf '%s\n' "$SNAPSHOT" | jq -r '
     (.backlog.records[] | select(.state == "done") | backlog_row(.))
    end),
   "",
+  "## Unowned Simulators",
+  (if .simulators.checked != true then
+    "Not checked: \(.simulators.reason // "no report")."
+   elif (.simulators.unowned | length) == 0 then
+    "Every Simulator device belongs to a live task."
+   else
+    "Devices no live task records; report only, never shut down or deleted automatically.",
+    "",
+    "| UDID | Name | State | Size |",
+    "| --- | --- | --- | --- |",
+    (.simulators.unowned[]
+     | "| \(.udid) | \(dash(.name)) | \(dash(.state)) | \(if .size_bytes == null then "-"
+         else "\((.size_bytes / 1e8 | round) / 10) GB" end) |")
+   end),
+  "",
   "## Secondmates",
   .secondmate_guidance.note
 '

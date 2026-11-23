@@ -110,6 +110,11 @@
 #     Which closed rows a home contributes is bin/fm-landed-lib.sh's rule, shared
 #     with the bearings projection so one Recently Landed section has one owner.
 #   contributions: cached owned-contribution coverage; fm-contributions.sh owns it.
+#   simulators: {checked,reason,unowned[{udid,name,state,size_bytes}]} - iOS
+#     Simulator devices no live task in any local home records, from
+#     `fm-sim.sh unowned --json` bounded by FM_SNAPSHOT_SIMULATOR_TIMEOUT
+#     (default 5s). Report-only: an unowned device may be the operator's own
+#     testing, so firstmate and the operator decide.
 #   secondmate_guidance: return-channel action note for renderers and bearings.
 #
 # --contribution-input prints only the canonical backlog/tasks ownership pair,
@@ -172,6 +177,7 @@ FM_SNAPSHOT_REGISTRY_LINES=${FM_SNAPSHOT_REGISTRY_LINES:-256}
 FM_SNAPSHOT_REGISTRY_BYTES=${FM_SNAPSHOT_REGISTRY_BYTES:-65536}
 FM_SNAPSHOT_REGISTRY_RECORDS=${FM_SNAPSHOT_REGISTRY_RECORDS:-40}
 FM_SNAPSHOT_REGISTRY_TIMEOUT=${FM_SNAPSHOT_REGISTRY_TIMEOUT:-2}
+FM_SNAPSHOT_SIMULATOR_TIMEOUT=${FM_SNAPSHOT_SIMULATOR_TIMEOUT:-5}
 validate_positive_bound() {  # <name> <value>
   case "$2" in
     ''|*[!0-9]*|0)
@@ -189,6 +195,7 @@ esac
 validate_positive_bound FM_SNAPSHOT_CREW_STATE_TIMEOUT "$FM_SNAPSHOT_CREW_STATE_TIMEOUT"
 validate_positive_bound FM_SNAPSHOT_LOCAL_READ_CONCURRENCY "$FM_SNAPSHOT_LOCAL_READ_CONCURRENCY"
 validate_positive_bound FM_SNAPSHOT_BUDGET "$FM_SNAPSHOT_BUDGET"
+validate_positive_bound FM_SNAPSHOT_SIMULATOR_TIMEOUT "$FM_SNAPSHOT_SIMULATOR_TIMEOUT"
 validate_positive_bound FM_SNAPSHOT_SECONDMATE_MAX_BYTES "$FM_SNAPSHOT_SECONDMATE_MAX_BYTES"
 validate_positive_bound FM_SNAPSHOT_SECONDMATE_CHILDREN "$FM_SNAPSHOT_SECONDMATE_CHILDREN"
 validate_positive_bound FM_SNAPSHOT_SECONDMATE_QUEUED "$FM_SNAPSHOT_SECONDMATE_QUEUED"
@@ -2044,6 +2051,13 @@ secondmate_current_json "$TASKS_JSON_FILE" "$SECONDMATE_CURRENT_JSON_FILE" \
   || { echo "fm-fleet-snapshot: registered secondmate aggregation failed" >&2; exit 1; }
 secondmate_landed_from_current_json "$SECONDMATE_CURRENT_JSON_FILE" "$SECONDMATE_LANDED_JSON_FILE" \
   || { echo "fm-fleet-snapshot: secondmate landed projection failed" >&2; exit 1; }
+SIMULATORS_JSON_FILE="$JSON_TRANSPORT_DIR/simulators.json"
+if ! FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" fm_run_timed "$FM_SNAPSHOT_SIMULATOR_TIMEOUT" \
+    "$SCRIPT_DIR/fm-sim.sh" unowned --json > "$SIMULATORS_JSON_FILE" 2> /dev/null \
+    || ! jq -e '.checked | type == "boolean"' "$SIMULATORS_JSON_FILE" > /dev/null 2>&1; then
+  jq -n '{checked:false,reason:"the unowned Simulator report did not complete",unowned:[]}' \
+    > "$SIMULATORS_JSON_FILE"
+fi
 
 jq -n \
   --arg generated "$SNAPSHOT_NOW" \
@@ -2060,6 +2074,7 @@ jq -n \
   --slurpfile scout_reports "$SCOUT_REPORTS_JSON_FILE" \
   --slurpfile secondmate_current "$SECONDMATE_CURRENT_JSON_FILE" \
   --slurpfile secondmate_landed "$SECONDMATE_LANDED_JSON_FILE" \
+  --slurpfile simulators "$SIMULATORS_JSON_FILE" \
   '($backlog[0]) as $backlog
    | ($tasks[0]) as $tasks
    | ($main_inventory[0]) as $main_inventory
@@ -2081,6 +2096,7 @@ jq -n \
      scout_reports:($scout_reports | map(. + {kind:report_kind(.id)})),
      secondmate_current:$secondmate_current,
      secondmate_landed:$secondmate_landed,
+     simulators:$simulators[0],
      secondmate_guidance:{
        note:"For kind=secondmate, bearings selects validated structured state from that registered home; parent events and bounded terminal evidence are fallback-only supplements and never current-state authority."
      }

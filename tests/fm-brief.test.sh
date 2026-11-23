@@ -220,6 +220,8 @@ test_ship_modes_generate_clean_briefs() {
       "$id: ship brief omitted exact-device Simulator cleanup"
     assert_grep 'before reporting done, even on failure' "$brief" \
       "$id: ship brief omitted Simulator cleanup on failure"
+    assert_grep "FM_HOME='$home' '$ROOT/bin/fm-sim.sh' create '$id'" "$brief" \
+      "$id: ship brief did not point at a task-owned Simulator"
     assert_grep "no user-visible change - screenshots not applicable" "$brief" \
       "$id: brief missing non-UI screenshot applicability wording"
     grep -qx "Delivery contract: mode=$mode" "$brief" \

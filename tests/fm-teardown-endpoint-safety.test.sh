@@ -1743,10 +1743,77 @@ test_simulator_cleanup_respects_spawn_lock_and_teardown_refusal() {
   pass "Simulator cleanup: spawn contention defers cleanup and refused teardown never invokes simctl"
 }
 
+# Task-owned devices: a logging xcrun with no lock or retirement precondition,
+# because own-device retirement runs while other tasks stay live.
+make_owned_simulator_case() {
+  local dir
+  dir=$(make_simulator_case "owned-$1")
+  cat > "$dir/fakebin/xcrun" << 'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${FM_SIMULATOR_TEST_DIR:?}/simctl.log"
+case "$*" in
+  'simctl list devices booted --json') printf '%s\n' "${FM_SIMULATOR_TEST_JSON:-}" ;;
+  'simctl list devices --json')
+    all=${FM_SIMULATOR_TEST_ALL_JSON-}
+    [ -n "$all" ] || all='{"devices":{}}'
+    printf '%s\n' "$all" ;;
+  'simctl shutdown '*) exit 0 ;;
+  'simctl delete '*) exit "${FM_SIMULATOR_TEST_DELETE_RC:-0}" ;;
+  *) exit 1 ;;
+esac
+SH
+  chmod +x "$dir/fakebin/xcrun"
+  printf '%s\n' "$dir"
+}
+
+test_simulator_cleanup_deletes_only_task_devices_while_others_live() {
+  local dir mine=11111111-1111-1111-1111-111111111111 theirs=33333333-3333-3333-3333-333333333333
+  dir=$(make_owned_simulator_case others-live)
+  printf '%s\n' "$mine" > "$dir/home/state/simulator-task.simulators"
+  fm_write_meta "$dir/home/state/other.meta" "worktree=$dir/other-ios-worktree" "kind=ship"
+  printf '%s\n' "$theirs" > "$dir/home/state/other.simulators"
+  run_simulator_case "$dir"
+  printf '%s\n' "simctl shutdown $mine" "simctl delete $mine" > "$dir/expected"
+  cmp -s "$dir/expected" "$dir/simctl.log" \
+    || fail "teardown must retire exactly its own recorded device: $(cat "$dir/simctl.log")"
+  assert_absent "$dir/home/state/simulator-task.simulators" "teardown kept the retired task's Simulator record"
+  assert_present "$dir/home/state/other.simulators" "teardown touched another task's Simulator record"
+  pass "Simulator cleanup: a task's own devices are deleted while another task is live, and nothing else"
+}
+
+test_simulator_cleanup_warns_when_a_task_device_survives() {
+  local dir mine=11111111-1111-1111-1111-111111111111
+  dir=$(make_owned_simulator_case survives)
+  printf '%s\n' "$mine" > "$dir/home/state/simulator-task.simulators"
+  fm_write_meta "$dir/home/state/other.meta" "kind=ship"
+  # An unreadable device list cannot prove the device gone, so the failed delete stands.
+  FM_SIMULATOR_TEST_ALL_JSON=broken FM_SIMULATOR_TEST_DELETE_RC=1 run_simulator_case "$dir"
+  assert_grep "could not be deleted ($mine)" "$dir/stderr" "a surviving task device must be named"
+  pass "Simulator cleanup: a task device that survives deletion is named without failing teardown"
+}
+
+test_simulator_cleanup_refused_teardown_keeps_task_devices() {
+  local dir
+  dir=$(make_owned_simulator_case refused)
+  printf '%s\n' 11111111-1111-1111-1111-111111111111 > "$dir/home/state/simulator-task.simulators"
+  fm_write_meta "$dir/home/state/simulator-task.meta" \
+    "window=wrong-endpoint" "worktree=$dir/worktree" "kind=ship"
+  if FM_SIMULATOR_TEST_DIR="$dir" FM_HOME="$dir/home" FM_ROOT_OVERRIDE="$ROOT" \
+    PATH="$dir/fakebin:$PATH" "$TEARDOWN" simulator-task > "$dir/stdout" 2> "$dir/stderr"; then
+    fail "invalid task identity unexpectedly allowed teardown"
+  fi
+  assert_absent "$dir/simctl.log" "refused teardown must not touch the task's Simulators"
+  assert_present "$dir/home/state/simulator-task.simulators" "refused teardown lost the Simulator record"
+  pass "Simulator cleanup: a refused teardown keeps the task's devices and record untouched"
+}
+
 test_simulator_cleanup_shuts_down_exact_booted_devices_best_effort
 test_simulator_cleanup_defers_for_any_remaining_task
 test_simulator_cleanup_skips_unavailable_and_invalid_inputs
 test_simulator_cleanup_respects_spawn_lock_and_teardown_refusal
+test_simulator_cleanup_deletes_only_task_devices_while_others_live
+test_simulator_cleanup_warns_when_a_task_device_survives
+test_simulator_cleanup_refused_teardown_keeps_task_devices
 test_invalid_endpoint_records_refuse_before_mutation
 test_worktree_identity_refusal_names_the_repair_path
 test_control_lock_contention_refuses_before_mutation
