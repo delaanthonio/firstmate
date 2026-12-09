@@ -367,7 +367,10 @@ Claude, Codex, OpenCode, Pi, pi-signed, Grok, Kimi, Cursor, and Muse share that 
 ### Simulator cleanup
 
 Each task owns at most one Simulator, created through `bin/fm-sim.sh create` on an iOS runtime that is already installed, which records the device in `state/<id>.simulators` before booting it; `bin/fm-sim-lib.sh` owns that ownership model.
-The helper refuses a second device and a runtime that is not installed, and the ship brief tells workers never to install Simulator runtimes or platforms.
+The helper refuses a second device and a runtime that is not installed, and the ship and scout briefs tell workers never to install Simulator runtimes or platforms.
+Only one task on the machine runs a Simulator at a time: `create` and `boot` first take the single-slot `ios-simulator` lease through the lease CLI, `bin/fm-sim.sh shutdown` and teardown release it, and while another task holds it they exit 75 naming that task without creating or booting anything; `bin/fm-resource-lease-lib.sh` owns that lease.
+Workers run heavy local builds under the same slot through `bin/fm-resource-lease.sh with-lease ios-simulator`, which runs directly under a hold the task already has.
+Where lease is not installed, every path warns and proceeds unlocked, and bootstrap reports it missing on macOS.
 A successful teardown shuts down and deletes exactly the task's recorded device, whatever other tasks are live, and never touches an unrecorded device on that path.
 The older shutdown sweep of every booted device still runs only when every registered local home's task set is empty.
 Every device no live task records, booted or not, is reported with its data size in the fleet view's "Unowned Simulators" section for the operator to decide, and is never shut down or deleted automatically.
@@ -383,15 +386,26 @@ ok - Simulator cleanup: unsupported host, absent xcrun, invalid state and simctl
 ok - Simulator cleanup: spawn contention defers cleanup and refused teardown never invokes simctl
 ok - Simulator cleanup: a task's own devices are deleted while another task is live, and nothing else
 ok - Simulator cleanup: a task device that survives deletion is named without failing teardown
-ok - Simulator cleanup: a refused teardown keeps the task's devices and record untouched
+ok - Simulator cleanup: teardown releases exactly the task's machine-wide leases
+ok - Simulator cleanup: a refused teardown keeps the task's devices, lease, and records untouched
 ok - fm-sim: create names the device for the task, records it before boot, and lists it
 ok - fm-sim: one device per task, only on an installed runtime the type supports
-ok - fm-sim: a device that fails to boot stays recorded for cleanup
+ok - fm-sim: a device that fails to boot stays recorded for cleanup and frees the Simulator slot
+ok - fm-sim: one task holds the Simulator lease from create or boot until shutdown, and others are refused naming it
+ok - fm-sim: without lease, Simulator use proceeds unlocked with a warning
 ok - fm-sim: create refuses without a live task record, an explicit home, or a safe id
 ok - fm-sim: unowned devices are reported with their sizes and never shut down or deleted
 ok - fm-sim: an untrustworthy record leaves the report unchecked rather than guessing
 ok - fm-sim: the fleet view surfaces unowned devices and their sizes for firstmate
+ok - fm-resource-lease: a command holds the lease while it runs and releases it on exit, even on failure
+ok - fm-resource-lease: a busy lease is refused with exit 75 naming the holder, unless the caller waits
+ok - fm-resource-lease: a task holding the lease through its Simulator runs its commands under that hold
+ok - fm-resource-lease: without lease the command runs unlocked after a warning
+ok - fm-resource-lease: malformed invocations are usage errors that never reach lease
 ```
+
+The lease cases above use the fixture `lease` from `tests/lib.sh` and were added on 2026-12-09.
+On 2026-12-09 a host smoke on macOS ran `bin/fm-resource-lease-lib.sh` and `bin/fm-resource-lease.sh` against the real lease CLI built from `github.com/delaanthonio/lease` (`lease version` printed `dev`) with a scratch `LEASE_DIR`, booting no device: `task-a`'s acquire recorded one token and a repeat acquire kept that one hold, `task-b`'s acquire and `with-lease` both exited 75 with `lease: resource "ios-simulator" slot 1 is held by task:task-a lease since ...`, `task-a`'s own `with-lease` ran under its existing hold after the acquiring shell had exited, release returned 0 and left `lease status --json` with no holder, and a `with-lease` command exiting 3 returned 3 with the slot free afterwards.
 
 On 2026-11-22 a host smoke on macOS with Xcode's iOS 26.5 runtime ran `fm-sim.sh create` against a scratch home: it created and booted `fm-smoke` as `com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro`, a second `create` for the same task exited 1 naming that device, `fm-sim.sh unowned --json` reported the host's six pre-existing devices and not the task's own, and `fm_sim_retire_devices` returned 0 and left no device with that UDID in `xcrun simctl list devices`.
 

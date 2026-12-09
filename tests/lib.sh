@@ -620,6 +620,62 @@ fm_fakebin() {
   printf '%s\n' "$fakebin"
 }
 
+# fm_fake_lease <fakebin>: install a fake lease CLI with one exclusive slot per
+# resource, its holds kept under <fakebin>/../lease-state and every call logged to
+# lease-state/calls. It reproduces the real CLI's surface Firstmate relies on:
+# acquire prints a token, a busy slot exits 75 naming the holder as
+# "task:<FM_TASK_ID>", status --json lists holders, release takes a token, and
+# run holds the slot only while its command runs.
+fm_fake_lease() {
+  local fakebin=$1 state
+  state="$(cd "$fakebin/.." && pwd)/lease-state"
+  mkdir -p "$state/held"
+  cat > "$fakebin/lease" <<SH
+#!/usr/bin/env bash
+state='$state'
+SH
+  cat >> "$fakebin/lease" <<'SH'
+printf '%s\n' "$*" >> "$state/calls"
+holder="task:${FM_TASK_ID:-anonymous} lease"
+busy() {  # <name>
+  [ -f "$state/held/$1" ] || return 1
+  echo "lease: resource \"$1\" slot 1 is held by $(sed -n 2p "$state/held/$1") since 2026-12-09T00:00:00Z" >&2
+}
+case "$1" in
+  acquire)
+    busy "$2" && exit 75
+    token="l-$(date +%s%N)$RANDOM"
+    printf '%s\n%s\n' "$token" "$holder" > "$state/held/$2"
+    printf '%s\n' "$token" ;;
+  release)
+    for f in "$state"/held/*; do
+      [ -f "$f" ] && [ "$(sed -n 1p "$f")" = "$2" ] && { rm -f "$f"; exit 0; }
+    done
+    echo "lease: unknown token or resource \"$2\"" >&2
+    exit 1 ;;
+  status)
+    if [ -f "$state/held/$2" ]; then
+      printf '[{"resource":"%s","total":1,"used":1,"holders":[{"slot":1,"holder":"%s"}]}]\n' "$2" "$(sed -n 2p "$state/held/$2")"
+    else
+      printf '[{"resource":"%s","total":1,"used":0,"holders":[]}]\n' "$2"
+    fi ;;
+  run)
+    name=$2
+    shift 2
+    while [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done
+    shift
+    busy "$name" && exit 75
+    printf '%s\n%s\n' run "$holder" > "$state/held/$name"
+    rc=0
+    "$@" || rc=$?
+    rm -f "$state/held/$name"
+    exit "$rc" ;;
+  *) exit 2 ;;
+esac
+SH
+  chmod +x "$fakebin/lease"
+}
+
 fm_fake_exit0() {
   local fakebin=$1 tool
   shift

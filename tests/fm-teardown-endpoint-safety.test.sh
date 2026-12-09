@@ -1792,10 +1792,31 @@ test_simulator_cleanup_warns_when_a_task_device_survives() {
   pass "Simulator cleanup: a task device that survives deletion is named without failing teardown"
 }
 
+test_simulator_cleanup_releases_task_resource_leases() {
+  local dir token other
+  dir=$(make_owned_simulator_case lease)
+  fm_fake_lease "$dir/fakebin"
+  printf '%s\n' 11111111-1111-1111-1111-111111111111 > "$dir/home/state/simulator-task.simulators"
+  token=$(FM_TASK_ID=simulator-task PATH="$dir/fakebin:$PATH" lease acquire ios-simulator)
+  printf 'ios-simulator\t%s\n' "$token" > "$dir/home/state/simulator-task.leases"
+  fm_write_meta "$dir/home/state/other.meta" "kind=ship"
+  other=$(FM_TASK_ID=other PATH="$dir/fakebin:$PATH" lease acquire xcode-other)
+  printf 'xcode-other\t%s\n' "$other" > "$dir/home/state/other.leases"
+  run_simulator_case "$dir"
+  assert_absent "$dir/lease-state/held/ios-simulator" "teardown must release the task's Simulator lease"
+  assert_absent "$dir/home/state/simulator-task.leases" "teardown must drop the task's lease record"
+  assert_grep 'task:other' "$dir/lease-state/held/xcode-other" "teardown released another task's lease"
+  assert_present "$dir/home/state/other.leases" "teardown touched another task's lease record"
+  pass "Simulator cleanup: teardown releases exactly the task's machine-wide leases"
+}
+
 test_simulator_cleanup_refused_teardown_keeps_task_devices() {
   local dir
   dir=$(make_owned_simulator_case refused)
+  fm_fake_lease "$dir/fakebin"
   printf '%s\n' 11111111-1111-1111-1111-111111111111 > "$dir/home/state/simulator-task.simulators"
+  printf 'ios-simulator\t%s\n' "$(FM_TASK_ID=simulator-task PATH="$dir/fakebin:$PATH" lease acquire ios-simulator)" \
+    > "$dir/home/state/simulator-task.leases"
   fm_write_meta "$dir/home/state/simulator-task.meta" \
     "window=wrong-endpoint" "worktree=$dir/worktree" "kind=ship"
   if FM_SIMULATOR_TEST_DIR="$dir" FM_HOME="$dir/home" FM_ROOT_OVERRIDE="$ROOT" \
@@ -1804,7 +1825,9 @@ test_simulator_cleanup_refused_teardown_keeps_task_devices() {
   fi
   assert_absent "$dir/simctl.log" "refused teardown must not touch the task's Simulators"
   assert_present "$dir/home/state/simulator-task.simulators" "refused teardown lost the Simulator record"
-  pass "Simulator cleanup: a refused teardown keeps the task's devices and record untouched"
+  assert_present "$dir/lease-state/held/ios-simulator" "refused teardown released the task's Simulator lease"
+  assert_present "$dir/home/state/simulator-task.leases" "refused teardown lost the lease record"
+  pass "Simulator cleanup: a refused teardown keeps the task's devices, lease, and records untouched"
 }
 
 test_simulator_cleanup_shuts_down_exact_booted_devices_best_effort
@@ -1813,6 +1836,7 @@ test_simulator_cleanup_skips_unavailable_and_invalid_inputs
 test_simulator_cleanup_respects_spawn_lock_and_teardown_refusal
 test_simulator_cleanup_deletes_only_task_devices_while_others_live
 test_simulator_cleanup_warns_when_a_task_device_survives
+test_simulator_cleanup_releases_task_resource_leases
 test_simulator_cleanup_refused_teardown_keeps_task_devices
 test_invalid_endpoint_records_refuse_before_mutation
 test_worktree_identity_refusal_names_the_repair_path

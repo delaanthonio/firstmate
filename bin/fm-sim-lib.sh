@@ -11,6 +11,8 @@
 # is the only kind a task's cleanup may shut down and delete. A device no live
 # task records is unowned: it is reported with its size, never touched, because
 # it may be the operator's own manual testing.
+# Only one task on the machine runs its device at a time, through the
+# Simulator lease bin/fm-resource-lease-lib.sh owns.
 #
 #   fm_sim_record_path <state> <id>
 #       Prints the task's record path.

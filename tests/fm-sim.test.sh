@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
-# Behavioral coverage for bin/fm-sim.sh with a fake xcrun: create records the
-# task's one device before booting it and names it for the task, refuses a
-# second device, a runtime that is not installed, or an unsupported device type,
-# refuses without a live task or explicit home, and the unowned report lists
-# every device no live task records with its size, without ever shutting one
-# down or deleting it, including in the fleet view.
+# Behavioral coverage for bin/fm-sim.sh with a fake xcrun and a fake lease:
+# create records the task's one device before booting it and names it for the
+# task, refuses a second device, a runtime that is not installed, or an
+# unsupported device type, refuses without a live task or explicit home, holds
+# the machine's one Simulator lease from create or boot until shutdown so a
+# second task is refused naming the holder, runs unlocked with a warning when
+# lease is absent, and the unowned report lists every device no live task
+# records with its size, without ever shutting one down or deleting it,
+# including in the fleet view. bin/fm-resource-lease.sh with-lease runs a heavy
+# command holding the same lease, releasing it on exit even on failure, refuses
+# a busy slot with exit 75 naming the holder, runs under the task's own existing
+# hold, and runs unlocked after a warning when lease is absent.
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -12,6 +18,7 @@ set -u
 
 TMP_ROOT=$(fm_test_tmproot fm-sim)
 SIM="$ROOT/bin/fm-sim.sh"
+WRAPPER="$ROOT/bin/fm-resource-lease.sh"
 OWNED=11111111-1111-1111-1111-111111111111
 RETIRED=22222222-2222-2222-2222-222222222222
 OPERATOR=33333333-3333-3333-3333-333333333333
@@ -43,22 +50,24 @@ case "$*" in
     n=$(grep -c '^simctl create ' "$FM_SIM_TEST_DIR/simctl.log")
     # The record must exist before boot, so only creation precedes it here.
     printf 'AAAAAAAA-0000-0000-0000-00000000000%s\n' "$n" ;;
-  'simctl boot '*)
-    grep -qx "${3:-}" "$FM_SIM_TEST_DIR/home/state/task-a.simulators" || exit 9
+  'simctl boot '*|'simctl bootstatus '*)
+    cat "$FM_SIM_TEST_DIR"/home/state/*.simulators 2> /dev/null | grep -qx "${3:-}" || exit 9
     exit "${FM_SIM_TEST_BOOT_RC:-0}" ;;
+  'simctl shutdown '*) exit 0 ;;
   'simctl list devices --json')
     printf '%s\n' "${FM_SIM_TEST_DEVICES:?}" ;;
   *) exit 1 ;;
 esac
 SH
   chmod +x "$fakebin/uname" "$fakebin/xcrun"
+  fm_fake_lease "$fakebin"
   printf '%s\n' "$dir"
 }
 
 run_sim() {  # <case-dir> <args...>
   local dir=$1
   shift
-  FM_SIM_TEST_DIR="$dir" FM_HOME="$dir/home" PATH="$dir/fakebin:$PATH" "$SIM" "$@"
+  FM_SIM_TEST_DIR="$dir" FM_HOME="$dir/home" PATH="$dir/fakebin:${FM_SIM_TEST_PATH:-$PATH}" "$SIM" "$@"
 }
 
 test_create_records_task_named_device_before_boot() {
@@ -111,7 +120,68 @@ test_create_failed_boot_keeps_the_record() {
   assert_grep 'did not boot' "$dir/err" "failed boot must be reported"
   assert_grep AAAAAAAA-0000-0000-0000-000000000001 "$dir/home/state/task-a.simulators" \
     "a device that failed to boot is still the task's to delete"
-  pass "fm-sim: a device that fails to boot stays recorded for cleanup"
+  assert_absent "$dir/lease-state/held/ios-simulator" "a device that failed to boot must not keep the Simulator slot"
+  assert_absent "$dir/home/state/task-a.leases" "a device that failed to boot must not keep a lease record"
+  pass "fm-sim: a device that fails to boot stays recorded for cleanup and frees the Simulator slot"
+}
+
+test_simulator_lease_held_from_create_until_shutdown() {
+  local dir udid_a udid_b rc acquires
+  dir=$(make_sim_case lease)
+  fm_write_meta "$dir/home/state/task-a.meta" "kind=ship"
+  fm_write_meta "$dir/home/state/task-b.meta" "kind=ship"
+  udid_a=$(run_sim "$dir" create task-a 2> "$dir/err") || fail "create failed: $(cat "$dir/err")"
+  assert_grep 'task:task-a' "$dir/lease-state/held/ios-simulator" "create must hold the Simulator lease as the task"
+  assert_grep "$(printf 'ios-simulator\tl-')" "$dir/home/state/task-a.leases" "create must record the task's hold"
+
+  rc=0
+  run_sim "$dir" create task-b > /dev/null 2> "$dir/err" || rc=$?
+  assert_equals 75 "$rc" "a second task's create must be refused as busy"
+  assert_grep 'held by task:task-a' "$dir/err" "the busy refusal must name the holding task"
+  assert_grep 'nothing was created' "$dir/err" "the busy refusal must say nothing was created"
+  ! grep -q '^simctl create fm-task-b' "$dir/simctl.log" || fail "a refused task must not create a device"
+  assert_absent "$dir/home/state/task-b.simulators" "a refused task must not record a device"
+
+  run_sim "$dir" shutdown task-a 2> "$dir/err" || fail "shutdown failed: $(cat "$dir/err")"
+  assert_grep "simctl shutdown $udid_a" "$dir/simctl.log" "shutdown must shut down the task's device"
+  assert_absent "$dir/lease-state/held/ios-simulator" "shutdown must release the Simulator lease"
+  assert_absent "$dir/home/state/task-a.leases" "shutdown must drop the task's lease record"
+  assert_equals "$udid_a" "$(run_sim "$dir" list task-a)" "shutdown must keep the device recorded for cleanup"
+
+  udid_b=$(run_sim "$dir" create task-b 2> "$dir/err") || fail "create after release failed: $(cat "$dir/err")"
+  run_sim "$dir" create task-b > /dev/null 2>&1 && fail "the holder's own second device was created"
+  acquires=$(grep -c '^acquire' "$dir/lease-state/calls")
+  run_sim "$dir" boot task-b > /dev/null 2> "$dir/err" || fail "the holder's own boot was refused: $(cat "$dir/err")"
+  assert_equals "$acquires" "$(grep -c '^acquire' "$dir/lease-state/calls")" \
+    "re-booting while holding the slot must not take a second hold"
+  rc=0
+  run_sim "$dir" boot task-a > /dev/null 2> "$dir/err" || rc=$?
+  assert_equals 75 "$rc" "booting again while another task holds the slot must be refused"
+  ! grep -q "simctl bootstatus $udid_a" "$dir/simctl.log" || fail "a refused boot must not boot the device"
+  run_sim "$dir" shutdown task-b 2> "$dir/err" || fail "shutdown failed: $(cat "$dir/err")"
+  run_sim "$dir" boot task-a > "$dir/booted" 2> "$dir/err" || fail "boot after release failed: $(cat "$dir/err")"
+  assert_equals "$udid_a" "$(cat "$dir/booted")" "boot must print the task's device"
+  assert_grep 'task:task-a' "$dir/lease-state/held/ios-simulator" "boot must take the Simulator lease for the task"
+  [ "$udid_a" != "$udid_b" ] || fail "each task must own its own device"
+  pass "fm-sim: one task holds the Simulator lease from create or boot until shutdown, and others are refused naming it"
+}
+
+test_absent_lease_falls_back_to_instructions() {
+  local dir udid
+  dir=$(make_sim_case no-lease)
+  rm -f "$dir/fakebin/lease"
+  fm_write_meta "$dir/home/state/task-a.meta" "kind=ship"
+  fm_write_meta "$dir/home/state/task-b.meta" "kind=ship"
+  export FM_SIM_TEST_PATH
+  FM_SIM_TEST_PATH=$(fm_test_base_path_sans "$PATH" lease)
+  udid=$(run_sim "$dir" create task-a 2> "$dir/err") || fail "create without lease failed: $(cat "$dir/err")"
+  assert_grep 'lease is not installed' "$dir/err" "create without lease must warn that the slot is unlocked"
+  run_sim "$dir" create task-b > /dev/null 2> "$dir/err" || fail "a second task without lease was blocked: $(cat "$dir/err")"
+  assert_absent "$dir/home/state/task-a.leases" "create without lease must not record a hold"
+  run_sim "$dir" shutdown task-a 2> "$dir/err" || fail "shutdown without lease failed: $(cat "$dir/err")"
+  assert_grep "simctl shutdown $udid" "$dir/simctl.log" "shutdown without lease must still shut the device down"
+  unset FM_SIM_TEST_PATH
+  pass "fm-sim: without lease, Simulator use proceeds unlocked with a warning"
 }
 
 test_create_refuses_without_live_task_or_home() {
@@ -180,10 +250,100 @@ test_fleet_view_surfaces_unowned_devices() {
   pass "fm-sim: the fleet view surfaces unowned devices and their sizes for firstmate"
 }
 
+make_lease_case() {  # <name>
+  local dir="$TMP_ROOT/$1" fakebin
+  mkdir -p "$dir/home/state"
+  fakebin=$(fm_fakebin "$dir")
+  fm_fake_lease "$fakebin"
+  printf '%s\n' "$dir"
+}
+
+run_wrapper() {  # <case-dir> <args...>
+  local dir=$1
+  shift
+  FM_HOME="$dir/home" PATH="$dir/fakebin:${FM_LEASE_TEST_PATH:-$PATH}" "$WRAPPER" "$@"
+}
+
+test_command_holds_the_lease_while_it_runs() {
+  local dir rc
+  dir=$(make_lease_case holds)
+  FM_TASK_ID=task-a run_wrapper "$dir" with-lease ios-simulator -- \
+    cp "$dir/lease-state/held/ios-simulator" "$dir/seen" \
+    || fail "with-lease failed"
+  assert_grep 'task:task-a' "$dir/seen" "the command must run while the task holds the lease"
+  assert_absent "$dir/lease-state/held/ios-simulator" "the lease must be released when the command exits"
+  rc=0
+  run_wrapper "$dir" with-lease ios-simulator -- sh -c 'exit 7' || rc=$?
+  assert_equals 7 "$rc" "with-lease must exit with the command's own status"
+  assert_absent "$dir/lease-state/held/ios-simulator" "a failed command must release the lease"
+  pass "fm-resource-lease: a command holds the lease while it runs and releases it on exit, even on failure"
+}
+
+test_busy_lease_refuses_naming_the_holder() {
+  local dir rc
+  dir=$(make_lease_case busy)
+  FM_TASK_ID=task-a PATH="$dir/fakebin:$PATH" lease acquire ios-simulator > /dev/null
+  rc=0
+  FM_TASK_ID=task-b run_wrapper "$dir" with-lease ios-simulator -- touch "$dir/ran" 2> "$dir/err" || rc=$?
+  assert_equals 75 "$rc" "a busy lease must be refused with exit 75"
+  assert_grep 'held by task:task-a' "$dir/err" "the refusal must name the holder"
+  assert_absent "$dir/ran" "a refused command must not run"
+  assert_grep 'run ios-simulator --no-wait --' "$dir/lease-state/calls" "with-lease must refuse rather than wait by default"
+  FM_TASK_ID=task-b run_wrapper "$dir" with-lease ios-simulator --wait 10m -- true 2> /dev/null || true
+  assert_grep 'run ios-simulator --wait 10m --' "$dir/lease-state/calls" "--wait must reach lease"
+  pass "fm-resource-lease: a busy lease is refused with exit 75 naming the holder, unless the caller waits"
+}
+
+test_task_hold_covers_its_own_commands() {
+  local dir token
+  dir=$(make_lease_case own-hold)
+  token=$(FM_TASK_ID=task-a PATH="$dir/fakebin:$PATH" lease acquire ios-simulator)
+  printf 'ios-simulator\t%s\n' "$token" > "$dir/home/state/task-a.leases"
+  FM_TASK_ID=task-a run_wrapper "$dir" with-lease ios-simulator -- touch "$dir/ran" \
+    || fail "the holder's own command was refused"
+  assert_present "$dir/ran" "the holder's own command must run"
+  assert_no_grep 'run ' "$dir/lease-state/calls" "the holder's command must run under its existing hold"
+  assert_grep 'task:task-a' "$dir/lease-state/held/ios-simulator" "running under the hold must not release it"
+  pass "fm-resource-lease: a task holding the lease through its Simulator runs its commands under that hold"
+}
+
+test_absent_lease_runs_unlocked() {
+  local dir
+  dir=$(make_lease_case absent)
+  rm -f "$dir/fakebin/lease"
+  FM_LEASE_TEST_PATH=$(fm_test_base_path_sans "$PATH" lease) \
+    run_wrapper "$dir" with-lease ios-simulator -- touch "$dir/ran" 2> "$dir/err" \
+    || fail "with-lease without lease failed"
+  assert_present "$dir/ran" "without lease the command must still run"
+  assert_grep 'lease is not installed' "$dir/err" "without lease the command must run after a warning"
+  pass "fm-resource-lease: without lease the command runs unlocked after a warning"
+}
+
+test_usage_errors() {
+  local dir args rc
+  dir=$(make_lease_case usage)
+  for args in '' 'with-lease' 'with-lease ios-simulator' 'with-lease ios-simulator --' \
+    'with-lease ios-simulator --wait -- true' 'with-lease ios-simulator true'; do
+    rc=0
+    # shellcheck disable=SC2086 # Each case is a word list.
+    run_wrapper "$dir" $args > /dev/null 2>&1 || rc=$?
+    assert_equals 2 "$rc" "'$args' must be a usage error"
+  done
+  assert_absent "$dir/lease-state/calls" "a usage error must not reach lease"
+  pass "fm-resource-lease: malformed invocations are usage errors that never reach lease"
+}
+
 test_create_records_task_named_device_before_boot
 test_create_allows_one_device_on_an_installed_runtime
 test_create_failed_boot_keeps_the_record
+test_simulator_lease_held_from_create_until_shutdown
+test_absent_lease_falls_back_to_instructions
 test_create_refuses_without_live_task_or_home
 test_unowned_report_lists_without_touching
 test_unowned_report_states_why_it_is_unchecked
 test_fleet_view_surfaces_unowned_devices
+test_command_holds_the_lease_while_it_runs
+test_busy_lease_refuses_naming_the_holder
+test_task_hold_covers_its_own_commands
+test_absent_lease_runs_unlocked
+test_usage_errors

@@ -55,7 +55,7 @@ unset TMUX TMUX_PANE HERDR_ENV HERDR_PANE_ID HERDR_SESSION HERDR_SOCKET_PATH PAS
 make_fake_toolchain() {
   local dir=$1 fakebin
   fakebin=$(fm_fakebin "$dir")
-  fm_fake_exit0 "$fakebin" tmux node chrome-devtools-axi
+  fm_fake_exit0 "$fakebin" tmux node chrome-devtools-axi lease
   fm_fake_version_tool "$fakebin" lavish-axi FM_FAKE_LAVISH_AXI_VERSION 0.1.80
   cat > "$fakebin/gh-axi" <<'SH'
 #!/usr/bin/env bash
@@ -622,6 +622,37 @@ much older quota-axi minor reports an upgrade^0.0.9^outdated^0.0.9
 unparseable quota-axi version reports an upgrade^quota-axi development build^outdated^unparseable
 ROWS
   pass "bootstrap separates an absent quota-axi from one below its version floor"
+}
+
+# lease is reported only where the Simulator lives, and only when absent.
+test_lease_is_reported_missing_on_macos_only() {
+  local os case_dir fakebin base out missing
+  missing='MISSING: lease (install: go install github.com/delaanthonio/lease/cmd/lease@latest)'
+  for os in Darwin Linux; do
+    case_dir="$TMP_ROOT/lease-$os"
+    mkdir -p "$case_dir/home/config"
+    printf '%s\n' manual > "$case_dir/home/config/backlog-backend"
+    fakebin=$(make_fake_toolchain "$case_dir")
+    cat > "$fakebin/uname" <<SH
+#!/usr/bin/env bash
+[ "\${1:-}" != -s ] || { echo $os; exit 0; }
+exec /usr/bin/uname "\$@"
+SH
+    chmod +x "$fakebin/uname"
+    out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$case_dir/home" FM_ROOT_OVERRIDE="$case_dir/home" \
+      FM_FAKE_TREEHOUSE_LEASE_HELP=1 "$ROOT/bin/fm-bootstrap.sh")
+    [ -z "$out" ] || fail "$os: an installed lease should be silent, got: $out"
+    rm -f "$fakebin/lease"
+    base=$(fm_test_base_path_sans "$BASE_PATH" lease)
+    out=$(PATH="$fakebin:$base" FM_HOME="$case_dir/home" FM_ROOT_OVERRIDE="$case_dir/home" \
+      FM_FAKE_TREEHOUSE_LEASE_HELP=1 "$ROOT/bin/fm-bootstrap.sh")
+    if [ "$os" = Darwin ]; then
+      [ "$out" = "$missing" ] || fail "Darwin: expected '$missing', got: $out"
+    else
+      [ -z "$out" ] || fail "Linux: an absent lease should be silent, got: $out"
+    fi
+  done
+  pass "bootstrap reports an absent lease on macOS, where the Simulator slot needs it, and nowhere else"
 }
 
 test_git_is_required_with_supported_install_instruction() {
@@ -1588,6 +1619,7 @@ test_gh_axi_min_version
 test_lavish_axi_min_version
 test_tasks_axi_min_version
 test_quota_axi_min_version
+test_lease_is_reported_missing_on_macos_only
 test_git_is_required_with_supported_install_instruction
 test_orca_backend_gates_orca_tool_only_when_selected
 test_session_provider_backends_do_not_require_tmux

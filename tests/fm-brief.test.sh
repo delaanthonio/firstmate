@@ -216,12 +216,7 @@ test_ship_modes_generate_clean_briefs() {
       "$id: review evidence displaced the code-quality pass"
     assert_grep "run the project's formatter." "$brief" \
       "$id: review evidence displaced the formatting requirement"
-    assert_grep 'xcrun simctl shutdown <udid>' "$brief" \
-      "$id: ship brief omitted exact-device Simulator cleanup"
-    assert_grep 'before reporting done, even on failure' "$brief" \
-      "$id: ship brief omitted Simulator cleanup on failure"
-    assert_grep "FM_HOME='$home' '$ROOT/bin/fm-sim.sh' create '$id'" "$brief" \
-      "$id: ship brief did not point at a task-owned Simulator"
+    assert_simulator_rule "$brief" "$home" "$id"
     assert_grep "no user-visible change - screenshots not applicable" "$brief" \
       "$id: brief missing non-UI screenshot applicability wording"
     grep -qx "Delivery contract: mode=$mode" "$brief" \
@@ -545,6 +540,20 @@ test_ship_contracts_are_mode_specific() {
   pass "fm-brief.sh: ship contracts match PR-producing and local-only delivery modes"
 }
 
+# Ship and scout briefs share one Simulator rule: the task's own device through
+# fm-sim.sh, heavy builds under the same machine-wide slot, and shutdown that
+# releases the slot before done.
+assert_simulator_rule() {  # <brief> <home> <id>
+  local brief=$1 home=$2 id=$3
+  assert_grep "FM_HOME='$home' '$ROOT/bin/fm-sim.sh' create '$id'" "$brief" \
+    "$id: brief did not point at a task-owned Simulator"
+  assert_grep "FM_HOME='$home' FM_TASK_ID='$id' '$ROOT/bin/fm-resource-lease.sh' with-lease ios-simulator -- <command>" \
+    "$brief" "$id: brief did not put heavy builds under the Simulator lease"
+  assert_grep 'exits 75, another task holds the slot' "$brief" "$id: brief did not say how a busy slot is refused"
+  assert_grep "with \`shutdown\` in place of \`create\`" "$brief" "$id: brief omitted the device shutdown that releases the slot"
+  assert_grep 'before reporting done, even on failure' "$brief" "$id: brief omitted Simulator cleanup on failure"
+}
+
 test_ship_contracts_do_not_leak_to_other_brief_kinds() {
   local home brief
   home="$TMP_ROOT/contract-scope-home"
@@ -554,6 +563,7 @@ test_ship_contracts_do_not_leak_to_other_brief_kinds() {
   brief="$home/data/brief-contract-scout/brief.md"
   assert_no_grep "# PR description contract" "$brief" "scout brief gained the PR description contract"
   assert_no_grep "# UI screenshot contract" "$brief" "scout brief gained the UI screenshot contract"
+  assert_simulator_rule "$brief" "$home" brief-contract-scout
 
   FM_HOME="$home" FM_SECONDMATE_CHARTER=ops \
     "$ROOT/bin/fm-brief.sh" brief-contract-secondmate --secondmate --no-projects >/dev/null 2>&1

@@ -1,11 +1,20 @@
 #!/usr/bin/env bash
-# fm-sim.sh - create, list, and report task-owned iOS Simulators.
+# fm-sim.sh - create, boot, shut down, list, and report task-owned iOS Simulators.
 #
 # Usage:
-#   FM_HOME=<home> fm-sim.sh create <task-id> [<device-type> [<runtime>]]
+#   FM_HOME=<home> fm-sim.sh create <task-id> [<device-type> [<runtime>]] [--wait <duration>]
+#   FM_HOME=<home> fm-sim.sh boot <task-id> [--wait <duration>]
+#   FM_HOME=<home> fm-sim.sh shutdown <task-id>
 #   FM_HOME=<home> fm-sim.sh list <task-id>
 #   FM_HOME=<home> fm-sim.sh unowned [--json]
 #
+# Only one task on the machine runs a Simulator at a time: create and boot
+# first take the machine-wide Simulator lease for the task
+# (bin/fm-resource-lease-lib.sh owns that lease), and shutdown and task cleanup
+# release it. While another task holds it they refuse with exit 75 and a message
+# naming the holder, creating and booting nothing, unless --wait gives a
+# duration to wait for the slot (for example 10m). When lease is not installed
+# they warn and proceed without the lock.
 # create makes the task's one device, named fm-<task-id>, records its UDID for
 # the live task before booting it, boots it, and prints the UDID. A task owns
 # at most one device: create refuses while one is recorded and names it, so the
@@ -23,6 +32,9 @@
 # bin/fm-teardown.sh shuts down and deletes the recorded device when the task is
 # cleaned up; a device that was recorded but failed to boot is still the task's
 # to delete.
+# boot boots the task's recorded device again after a shutdown.
+# shutdown shuts down the task's recorded device and releases its Simulator
+# lease; a worker runs it when it is done with the Simulator, even on failure.
 # list prints the task's recorded UDID.
 # unowned reports every existing device, booted or not, that no live task in
 # any local Firstmate home records (bin/fm-wake-lib.sh's
@@ -32,7 +44,8 @@
 # operator decides.
 # bin/fm-sim-lib.sh owns the record format and ownership model.
 # FM_HOME must be explicit, so a worker can never record a device in another
-# home. Exit 0 on success, 1 on a failed operation, 2 on invalid usage.
+# home. Exit 0 on success, 1 on a failed operation, 2 on invalid usage, 75 when
+# another task holds the Simulator lease.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -55,6 +68,8 @@ STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
 . "$SCRIPT_DIR/fm-sim-lib.sh"
 # shellcheck source=bin/fm-pr-lib.sh
 . "$SCRIPT_DIR/fm-pr-lib.sh"
+# shellcheck source=bin/fm-resource-lease-lib.sh
+. "$SCRIPT_DIR/fm-resource-lease-lib.sh"
 
 require_task() {  # <task-id>
   fm_task_id_path_safe "${1-}" || { echo "error: invalid task id" >&2; exit 2; }
@@ -84,8 +99,50 @@ resolve_device() {  # <device-type-or-empty> <runtime-or-empty>
   ' 2> /dev/null
 }
 
+# Parses an optional trailing "--wait <duration>" into LEASE_WAIT and the
+# remaining positional arguments into ARGS.
+parse_wait() {
+  LEASE_WAIT=
+  ARGS=()
+  while [ "$#" -gt 0 ]; do
+    if [ "$1" = --wait ]; then
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { usage >&2; exit 2; }
+      LEASE_WAIT=$2
+      shift 2
+      continue
+    fi
+    ARGS+=("$1")
+    shift
+  done
+}
+
+# Takes the machine-wide Simulator lease for the task, or exits naming why.
+acquire_simulator() {  # <task-id> <what-is-refused>
+  local rc=0
+  fm_resource_lease_task_acquire "$STATE" "$1" "$FM_RESOURCE_LEASE_SIMULATOR" "$LEASE_WAIT" || rc=$?
+  case "$rc" in
+    0) ;;
+    "$FM_RESOURCE_LEASE_BUSY")
+      echo "error: another task holds the machine's one Simulator slot (above); $2 - retry once it is released, or pass --wait <duration>" >&2
+      exit "$rc" ;;
+    *) echo "error: the machine-wide Simulator lease could not be taken; $2" >&2; exit 1 ;;
+  esac
+}
+
+release_simulator() {  # <task-id>
+  fm_resource_lease_task_release "$STATE" "$1" "$FM_RESOURCE_LEASE_SIMULATOR"
+}
+
+recorded_udids() {  # <task-id>
+  fm_sim_recorded_udids "$STATE" "$1" \
+    || { echo "error: $(fm_sim_record_path "$STATE" "$1") is not a readable Simulator record" >&2; exit 1; }
+}
+
 cmd_create() {
-  local id=${1-} type=${2-} runtime=${3-} record udids name udid resolved
+  local id type runtime record udids name udid resolved
+  parse_wait "$@"
+  set -- ${ARGS[@]+"${ARGS[@]}"}
+  id=${1-} type=${2-} runtime=${3-}
   [ "$#" -ge 1 ] && [ "$#" -le 3 ] || { usage >&2; exit 2; }
   require_task "$id"
   require_tools
@@ -93,7 +150,7 @@ cmd_create() {
   udids=$(fm_sim_recorded_udids "$STATE" "$id") \
     || { echo "error: $record is not a readable Simulator record; nothing was created" >&2; exit 1; }
   if [ -n "$udids" ]; then
-    echo "error: $id already owns Simulator $(printf '%s\n' "$udids" | paste -sd ' ' -); reuse it rather than creating another" >&2
+    echo "error: $id already owns Simulator $(printf '%s\n' "$udids" | paste -sd ' ' -); reuse it rather than creating another (boot it again with: fm-sim.sh boot $id)" >&2
     exit 1
   fi
   resolved=$(resolve_device "$type" "$runtime") || {
@@ -103,24 +160,68 @@ cmd_create() {
   runtime=${resolved%% *}
   type=${resolved#* }
   name="fm-$id"
-  udid=$(xcrun simctl create "$name" "$type" "$runtime") \
-    || { echo "error: simctl could not create $name ($type on $runtime)" >&2; exit 1; }
-  fm_sim_udid_valid "$udid" || { echo "error: simctl create returned an invalid UDID for $name" >&2; exit 1; }
+  acquire_simulator "$id" "nothing was created"
+  if ! udid=$(xcrun simctl create "$name" "$type" "$runtime"); then
+    release_simulator "$id" || true
+    echo "error: simctl could not create $name ($type on $runtime)" >&2
+    exit 1
+  fi
+  if ! fm_sim_udid_valid "$udid"; then
+    release_simulator "$id" || true
+    echo "error: simctl create returned an invalid UDID for $name" >&2
+    exit 1
+  fi
   if ! printf '%s\n' "$udid" >> "$record"; then
     xcrun simctl delete "$udid" > /dev/null 2>&1 || true
+    release_simulator "$id" || true
     echo "error: could not record $udid in $record; the device was deleted" >&2
     exit 1
   fi
-  xcrun simctl boot "$udid" > /dev/null \
-    || { echo "error: $name ($udid) is recorded for $id but did not boot" >&2; exit 1; }
+  if ! xcrun simctl boot "$udid" > /dev/null; then
+    release_simulator "$id" || true
+    echo "error: $name ($udid) is recorded for $id but did not boot" >&2
+    exit 1
+  fi
   printf '%s\n' "$udid"
+}
+
+cmd_boot() {
+  local id udids udid
+  parse_wait "$@"
+  [ "${#ARGS[@]}" -eq 1 ] || { usage >&2; exit 2; }
+  id=${ARGS[0]}
+  require_task "$id"
+  require_tools
+  udids=$(recorded_udids "$id")
+  [ -n "$udids" ] || { echo "error: $id has no recorded Simulator; run create first" >&2; exit 1; }
+  acquire_simulator "$id" "nothing was booted"
+  for udid in $udids; do
+    xcrun simctl bootstatus "$udid" -b > /dev/null 2>&1 && continue
+    release_simulator "$id" || true
+    echo "error: $udid is recorded for $id but did not boot" >&2
+    exit 1
+  done
+  printf '%s\n' "$udids"
+}
+
+cmd_shutdown() {
+  local id=${1-} udids udid
+  [ "$#" -eq 1 ] || { usage >&2; exit 2; }
+  require_task "$id"
+  udids=$(recorded_udids "$id")
+  if [ -n "$udids" ]; then
+    require_tools
+    for udid in $udids; do
+      xcrun simctl shutdown "$udid" > /dev/null 2>&1 || true
+    done
+  fi
+  release_simulator "$id" || exit 1
 }
 
 cmd_list() {
   [ "$#" -eq 1 ] || { usage >&2; exit 2; }
   require_task "$1"
-  fm_sim_recorded_udids "$STATE" "$1" \
-    || { echo "error: $(fm_sim_record_path "$STATE" "$1") is not a readable Simulator record" >&2; exit 1; }
+  recorded_udids "$1"
 }
 
 cmd_unowned() {
@@ -153,6 +254,8 @@ sub=${1:-}
 [ "$#" -gt 0 ] && shift
 case "$sub" in
   create) cmd_create "$@" ;;
+  boot) cmd_boot "$@" ;;
+  shutdown) cmd_shutdown "$@" ;;
   list) cmd_list "$@" ;;
   unowned) cmd_unowned "$@" ;;
   *) usage >&2; exit 2 ;;

@@ -11,6 +11,9 @@
 # A device that survives is named in a warning and does not fail teardown; an
 # unreadable record, or a host without xcrun or jq, keeps the record and touches
 # nothing. No unrecorded device is touched on that path.
+# It then releases every machine-wide resource lease the task still holds,
+# including its Simulator lease (bin/fm-resource-lease-lib.sh owns those
+# holds); a hold that survives is named in a warning and its record is kept.
 # After successful local cleanup on macOS, best-effort shutdown of booted iOS
 # Simulators runs only when every registered local home's task set is empty.
 # Any remaining record (including a finished or uncertain worker) defers it:
@@ -580,6 +583,8 @@ fm_backlog_directory_present "$STATE" "state directory" || {
 . "$SCRIPT_DIR/fm-lease-lib.sh"
 # shellcheck source=bin/fm-sim-lib.sh
 . "$SCRIPT_DIR/fm-sim-lib.sh"
+# shellcheck source=bin/fm-resource-lease-lib.sh
+. "$SCRIPT_DIR/fm-resource-lease-lib.sh"
 # Role partition: forced teardown discards work, and the supervision branch
 # never discards anything - only an ordinary landed-work teardown is branch
 # territory (contract: bin/fm-lease-lib.sh).
@@ -4458,6 +4463,7 @@ if [ -d "$STATE" ]; then
   "$SCRIPT_DIR/fm-home-summary-refresh.sh" --best-effort || true
 fi
 teardown_retire_task_simulators
+[ ! -d "$STATE" ] || fm_resource_lease_task_release "$STATE" "$ID" || true
 if [ "$TEARDOWN_POOL_SLOT_LOST" = 0 ]; then
   teardown_shutdown_idle_simulators || true
 fi

@@ -112,8 +112,10 @@
 # disagrees, so an adjusted brief and the recorded task metadata cannot drift
 # apart.
 # Ship briefs begin with a worktree-isolation assertion before the branch step.
-# Ship workers create their one task-owned iOS Simulator through bin/fm-sim.sh,
-# never install Simulator runtimes, and shut down the exact devices they boot
+# Ship and scout workers create their one task-owned iOS Simulator through
+# bin/fm-sim.sh, which holds the machine's one Simulator slot for the task, run
+# heavy local builds under that slot through bin/fm-resource-lease.sh, never
+# install Simulator runtimes, and shut their device down (releasing the slot)
 # before reporting done.
 # Both crewmate scaffolds carry one shared rule against administering the
 # infrastructure every lane shares - the no-mistakes daemon and the worktree pool
@@ -183,6 +185,8 @@ esac
 . "$SCRIPT_DIR/fm-dod-lib.sh"
 # shellcheck source=bin/fm-role-lib.sh
 . "$SCRIPT_DIR/fm-role-lib.sh"
+# shellcheck source=bin/fm-resource-lease-lib.sh
+. "$SCRIPT_DIR/fm-resource-lease-lib.sh"
 PAUSED_VERB=${FM_CLASSIFY_PAUSED_VERB:-$FM_CLASSIFY_PAUSED_VERB_DEFAULT}
 IFS= read -r -d '' CREWMATE_PAUSE_INSTRUCTIONS <<EOF || true
    Use \`$PAUSED_VERB: {why}\` - distinct from \`blocked:\` - when deliberately waiting for work or an external condition expected to clear on its own, including your own validation round.
@@ -695,6 +699,20 @@ IFS= read -r -d '' SHARED_NO_CD_RULE <<'EOF' || true
 EOF
 SHARED_NO_CD_RULE=${SHARED_NO_CD_RULE%$'\n'}
 
+# One shared string keeps the ship and scout Simulator rule identical. The
+# machine has one Simulator slot, a lease bin/fm-resource-lease-lib.sh owns.
+SIM_CMD="FM_HOME=$(shell_quote "$FM_HOME") $(shell_quote "$FM_ROOT/bin/fm-sim.sh")"
+LEASE_CMD="FM_HOME=$(shell_quote "$FM_HOME") FM_TASK_ID=$(shell_quote "$ID") $(shell_quote "$FM_ROOT/bin/fm-resource-lease.sh")"
+IFS= read -r -d '' SHARED_SIMULATOR_RULE <<EOF || true
+
+9. If you need an iOS Simulator (for \`xcrun simctl\`, Expo/Xcode, or browser/simulator demos), never boot a shared or default device: run \`$SIM_CMD create $(shell_quote "$ID")\`, which takes the machine's one Simulator slot for this task, then creates, records, and boots this task's one device on an already-installed iOS runtime and prints its UDID; target only that UDID and reuse it rather than creating more (the same command with \`list\` in place of \`create\` prints it, and \`boot\` boots it again after a shutdown).
+   Only one task on this machine may run a Simulator or a heavy local build at a time. Run every heavy local build (\`xcodebuild\`, Xcode or Expo native builds) as \`$LEASE_CMD with-lease $FM_RESOURCE_LEASE_SIMULATOR -- <command>\`, which holds that same slot for exactly the command and releases it when the command exits, even on failure.
+   When \`create\`, \`boot\`, or \`with-lease\` exits 75, another task holds the slot and the message names it: do not boot a device or start the build another way; append \`paused [at=<epoch>]: waiting for the machine's Simulator slot held by {holder}\` and retry later, or pass \`--wait <duration>\` (such as \`--wait 10m\`) to wait for it.
+   Never install Simulator runtimes or platforms (\`xcodebuild -downloadPlatform\` or \`-downloadAllPlatforms\`, \`xcrun simctl runtime add\`, Xcode component downloads) and never create other devices; if the needed runtime is not installed, report \`blocked\`.
+   As soon as you are done with the Simulator, and always before reporting done, even on failure, run the same command with \`shutdown\` in place of \`create\`: it shuts down this task's device and releases the slot for other tasks; cleanup deletes this task's recorded devices.
+EOF
+SHARED_SIMULATOR_RULE=${SHARED_SIMULATOR_RULE%$'\n'}
+
 if [ -n "$BASE_BRANCH" ]; then
   SETUP_BASE="You are in a disposable git worktree of $REPO, at a detached HEAD on a clean copy of its base branch.
 Base branch: $BASE_BRANCH"
@@ -743,6 +761,7 @@ $CREWMATE_PAUSE_INSTRUCTIONS
    Firstmate's reply normally writes that closing line at answer time; when a blocker or wait clears WITHOUT a firstmate reply, append \`resolved [at=<epoch>]: {how it cleared}\` yourself (same \`[key=<slug>]\` if you opened it with one) as you resume.
 $SHARED_INFRA_RULE
 $SHARED_NO_CD_RULE
+$SHARED_SIMULATOR_RULE
 
 $WAIT_BLOCK$INBOX_SECTION
 
@@ -827,10 +846,7 @@ $ASK_USER_BLOCK
    Firstmate's reply normally writes that closing line at answer time; when a blocker or wait clears WITHOUT a firstmate reply, append \`resolved [at=<epoch>]: {how it cleared}\` yourself (same \`[key=<slug>]\` if you opened it with one) as you resume.
 $SHARED_INFRA_RULE
 $SHARED_NO_CD_RULE
-
-9. If you need an iOS Simulator (for \`xcrun simctl\`, Expo/Xcode, or browser/simulator demos), never boot a shared or default device: run \`FM_HOME=$(shell_quote "$FM_HOME") $(shell_quote "$FM_ROOT/bin/fm-sim.sh") create $(shell_quote "$ID")\`, which creates, records, and boots this task's one device on an already-installed iOS runtime and prints its UDID, and target only that UDID; reuse it rather than creating more (the same command with \`list\` in place of \`create\` prints it).
-   Never install Simulator runtimes or platforms (\`xcodebuild -downloadPlatform\` or \`-downloadAllPlatforms\`, \`xcrun simctl runtime add\`, Xcode component downloads) and never create other devices; if the needed runtime is not installed, report \`blocked\`.
-   Shut down each device you booted with \`xcrun simctl shutdown <udid>\` before reporting done, even on failure; cleanup deletes this task's recorded devices.
+$SHARED_SIMULATOR_RULE
 
 $WAIT_BLOCK$INBOX_SECTION
 
