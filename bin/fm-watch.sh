@@ -2877,6 +2877,16 @@ clear_pause_state() {  # <window-key>
   rm -f "$STATE/.paused-$key" "$STATE/.paused-rechecked-$key" "$STATE/.paused-resurfaced-$key"
 }
 
+# Surface a terminal crew state that superseded a declared wait. The opt-in
+# superseded-wait check (paused_wait_superseded) bounds its once-per-declaration
+# and run cadence with this window's re-surface marker, so it answers before the
+# pause state and that marker are cleared; absent its flag it returns at once.
+surface_terminal_pause_class() {  # <window> <task> <window-key> <hash> <dialog> <pause-class>
+  if paused_wait_superseded "$1" "$2"; then return 0; fi
+  clear_pause_state "$3"
+  surface_nonterminal_stale "$1" "$4" "$5" "$6"
+}
+
 # The hash-scoped half of clear_pause_tracking: the stale suppressor, its wedge
 # timer, escalation count, and any cap markers that episode fired, and both
 # deferral chains the timer can take - the write- and validating-deferral
@@ -5191,8 +5201,7 @@ EOF
                 handle_paused_stale "$w" "$task" "$h"
                 ;;
               terminal:*)
-                clear_pause_state "$key"
-                surface_nonterminal_stale "$w" "$h" "$dialog" "$pause_class"
+                surface_terminal_pause_class "$w" "$task" "$key" "$h" "$dialog" "$pause_class"
                 ;;
               *)
                 surface_nonterminal_stale "$w" "$h" "$dialog"
@@ -5212,12 +5221,10 @@ EOF
                          if [ "$(cat "$STATE/.paused-rechecked-$key" 2>/dev/null || true)" = "$pause_class" ]; then
                            handle_paused_stale "$w" "$task" "$h" terminal
                          else
-                           clear_pause_state "$key"
-                           surface_nonterminal_stale "$w" "$h" "$dialog" "$pause_class"
+                           surface_terminal_pause_class "$w" "$task" "$key" "$h" "$dialog" "$pause_class"
                          fi ;;
                 terminal:*)
-                         clear_pause_state "$key"
-                         surface_nonterminal_stale "$w" "$h" "$dialog" "$pause_class" ;;
+                         surface_terminal_pause_class "$w" "$task" "$key" "$h" "$dialog" "$pause_class" ;;
                 *)       if [ -e "$STATE/.paused-resurfaced-$key" ]; then
                            handle_paused_stale "$w" "$task" "$h"
                          else
