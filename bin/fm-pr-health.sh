@@ -254,6 +254,7 @@ STEP='
          | if . == "" then "an unknown account" else @json end) as $actor
       | {fp:($p + {final:true}),
          event:(if $already then "" elif $merged then "merged" else "closed" end),
+         fallback:($already | not) and (($opt_final and ($p.open_seen // false)) | not),
          lines:(if $already then []
            elif $opt_final and ($p.open_seen // false) then
              ["pr-health: \($url) \(if $merged then "merged" else "closed" end) by \($actor) (task \($owners))"]
@@ -554,7 +555,7 @@ EOF
 }
 
 poll() {
-  local deadline timeout url step event pid index=0 read_dir now full
+  local deadline timeout url step event fallback pid index=0 read_dir now full
   local pids=()
   flag_on || exit 0
   load_health_opts
@@ -647,16 +648,17 @@ poll() {
     step=$(cat "$TMP/step.json")
     [ "$step" != null ] || { printf '%s\n' "$url" >> "$TMP/unsettled"; continue; }
     event=$(jq -r '.event // ""' "$TMP/step.json")
-    # The canonical "merge landed" wake is the merge note; a printed line would
-    # only duplicate it unless this home opted into final lines. On any report
-    # failure the line below stays as the fallback, so the merge can never fall
-    # silent.
+    fallback=$(jq -r '.fallback // false' "$TMP/step.json")
+    # The canonical "merge landed" wake is the merge note; a fallback line would
+    # only duplicate it, and only the opted-in line for a PR seen open prints
+    # beside it. On any report failure the fallback line stays, so the merge can
+    # never fall silent. A fallback close line prints only for a PR recorded ready.
     if [ "$event" = merged ] && report_final_merge "$url"; then
-      if [ "${FM_PR_HEALTH_FINAL:-}" != 1 ]; then
+      if [ "$fallback" = true ]; then
         jq '{fp, lines: []}' "$TMP/step.json" > "$TMP/step-cut.json" \
           && mv "$TMP/step-cut.json" "$TMP/step.json"
       fi
-    elif [ "$event" = closed ] && [ "${FM_PR_HEALTH_FINAL:-}" != 1 ] && ! recorded_ready "$url"; then
+    elif [ "$event" = closed ] && [ "$fallback" = true ] && ! recorded_ready "$url"; then
       jq '{fp, lines: []}' "$TMP/step.json" > "$TMP/step-cut.json" \
         && mv "$TMP/step-cut.json" "$TMP/step.json"
     fi
