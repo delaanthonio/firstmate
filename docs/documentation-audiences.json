@@ -194,6 +194,10 @@
       "audience": "agent-runtime"
     },
     {
+      "path": ".agents/skills/harness-adapters/references/harness/abacusai.md",
+      "audience": "agent-runtime"
+    },
+    {
       "path": ".agents/skills/harness-adapters/references/harness/agy.md",
       "audience": "agent-runtime"
     },
@@ -235,6 +239,10 @@
     },
     {
       "path": ".agents/skills/harness-adapters/references/harness/kimi.md",
+      "audience": "agent-runtime"
+    },
+    {
+      "path": ".agents/skills/harness-adapters/references/harness/hermes.md",
       "audience": "agent-runtime"
     },
     {
@@ -498,6 +506,10 @@
       "audience": "agent-runtime"
     },
     {
+      "path": "docs/supervision-protocols/codex-checkpoint.md",
+      "audience": "agent-runtime"
+    },
+    {
       "path": "docs/supervision-protocols/cursor.md",
       "audience": "agent-runtime"
     },
@@ -558,6 +570,10 @@
       "audience": "operator-current"
     },
     {
+      "path": "docs/verification/abacusai.md",
+      "audience": "maintainer-verification"
+    },
+    {
       "path": "docs/verification/agy.md",
       "audience": "maintainer-verification"
     },
@@ -587,6 +603,10 @@
     },
     {
       "path": "docs/verification/fork-sync-droid-2026-08-18.md",
+      "audience": "maintainer-verification"
+    },
+    {
+      "path": "docs/verification/hermes.md",
       "audience": "maintainer-verification"
     },
     {
@@ -666,11 +686,27 @@
       "audience": "maintainer-verification"
     },
     {
+      "path": "tests/fixtures/codex-0.172.0-hooks/browser.txt",
+      "audience": "maintainer-verification"
+    },
+    {
+      "path": "tests/fixtures/codex-0.172.0-hooks/event.txt",
+      "audience": "maintainer-verification"
+    },
+    {
+      "path": "tests/fixtures/codex-0.172.0-hooks/picker.txt",
+      "audience": "maintainer-verification"
+    },
+    {
       "path": ".agents/skills/agent-skill-trigger-index/SKILL.md",
       "audience": "agent-runtime"
     },
     {
       "path": ".agents/skills/away-quiet-supervision/SKILL.md",
+      "audience": "agent-runtime"
+    },
+    {
+      "path": ".agents/skills/lavish-url/SKILL.md",
       "audience": "agent-runtime"
     },
     {

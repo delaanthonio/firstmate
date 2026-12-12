@@ -9,9 +9,10 @@
 #       lock is held by a live daemon (a REFRESH: no stale-artifact clear);
 #     - otherwise preserves staged delivery artifacts when the durable .afk
 #       flag proves this is recovery within the same away lifecycle, or clears
-#       prior-lifecycle artifacts for a genuinely fresh direct start, then execs
-#       bin/fm-supervise-daemon.sh in the foreground. A prepared start was
-#       already classified transactionally by bin/fm-afk-launch.sh.
+#       prior-lifecycle delivery caches and per-task markers for a genuinely
+#       fresh direct start, then execs bin/fm-supervise-daemon.sh in the
+#       foreground. A prepared start was already classified transactionally by
+#       bin/fm-afk-launch.sh.
 #
 # This file is sourceable: its BASH_SOURCE guard keeps main from running, while
 # exposing the daemon-lock helpers and fm_afk_clear_stale_artifacts. Sourcing it
@@ -44,37 +45,32 @@ FM_AFK_DAEMON="$FM_AFK_START_DIR/fm-supervise-daemon.sh"
 . "$FM_AFK_START_DIR/fm-wake-lib.sh"
 
 fm_afk_start_usage() {
-  sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 # fm_afk_clear_stale_artifacts: on a genuinely fresh away-lifecycle entry
-# (state/.afk was absent before entry), drop legacy delivery artifacts.
-# Receipt-era unacknowledged work is preserved across fresh entries as well.
-# The durable away flag survives both daemon and primary-session restarts, so a
-# dead daemon alone never makes these artifacts stale. This helper is not called
-# for same-lifecycle recovery or a live-daemon refresh.
+# (state/.afk was absent before entry), drop legacy delivery caches and the
+# per-task episode markers. Receipt-era unacknowledged work is preserved across
+# fresh entries as well. The durable away flag survives both daemon and
+# primary-session restarts, so a dead daemon alone never makes these artifacts
+# stale. This helper is not called for same-lifecycle recovery or a live-daemon
+# refresh. Durable wake-queue rows and classification positions must remain
+# intact for replay and catch-all reconciliation by bin/fm-supervise-daemon.sh.
+# .agents/skills/afk/SKILL.md "Stale-artifact lifecycle" owns the session contract.
 fm_afk_clear_stale_artifacts() {  # <state-dir>
-  local state=$1 line win key
-  # Receipt-era work survives fresh entry; legacy discard re-arms its warnings.
+  local state=$1
+  # Receipt-era work survives fresh entry; a discarded legacy buffer takes its
+  # repeat-suppression markers with it below.
   if [ ! -f "$state/.supervisor-receipt.json" ] || [ ! -s "$state/.subsuper-escalations" ]; then
-    # Unknown-state warnings suppress repeats even after delivery. Re-arm only
-    # warnings still in the buffer being discarded, preserving delivered ones.
-    if [ -s "$state/.subsuper-escalations" ] && compgen -G "$state/.subsuper-reported-stale-*" >/dev/null; then
-      _fm_wake_require_classify || return 1
-      while IFS= read -r line || [ -n "$line" ]; do
-        case "$line" in
-          stale\ persisted\ *s\ \(possible\ wedge\):\ *)
-            win=${line#* (possible wedge): }
-            key=$(window_to_task "$win" "$state" | tr ':/.' '___')
-            rm -f "$state/.subsuper-reported-stale-$key" || return 1
-            ;;
-        esac
-      done < "$state/.subsuper-escalations"
-    fi
     rm -f "$state/.subsuper-escalations" "$state/.subsuper-escalations.since" || return 1
   fi
   rm -f "$state/.subsuper-inject-wedged" \
-        "$state/.subsuper-unknown-acked" 2>/dev/null
+        "$state/.subsuper-unknown-acked" \
+        "$state"/.subsuper-stale-* \
+        "$state"/.subsuper-reported-stale-* \
+        "$state"/.subsuper-dialog-* \
+        "$state"/.subsuper-paused-* \
+        "$state"/.subsuper-pause-until-due-* 2>/dev/null
 }
 
 daemon_lock_owner() {

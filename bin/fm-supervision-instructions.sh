@@ -104,11 +104,22 @@ if [ -z "$HARNESS" ]; then
 fi
 
 case "$HARNESS" in
+  hermes)
+    echo 'error: hermes is a crewmate/scout adapter only; primary supervision is unsupported' >&2
+    exit 1 ;;
   claude|codex|opencode|pi|grok|cursor|omp|agy|droid) SNIPPET="$DOC_DIR/$HARNESS.md" ;;
   pi-signed) SNIPPET="$DOC_DIR/pi.md" ;;
   *) HARNESS=unknown; SNIPPET="$DOC_DIR/unknown.md" ;;
 esac
 [ -f "$SNIPPET" ] || SNIPPET="$DOC_DIR/unknown.md"
+CODEX_PARK=0
+if [ "$HARNESS" = codex ]; then
+  if [ -x "$SCRIPT_DIR/fm-codex-stop-park.sh" ] && "$SCRIPT_DIR/fm-codex-stop-park.sh" --capable; then
+    CODEX_PARK=1
+  else
+    SNIPPET="$DOC_DIR/codex-checkpoint.md"
+  fi
+fi
 HOST_SNIPPET=
 grok_arm='bin/fm-watch-arm.sh'
 case "$HARNESS" in
@@ -158,13 +169,18 @@ if [ "$X_MODE" -eq 0 ] && [ -f "$x_mode_env" ]; then
 fi
 
 render_snippet() {  # [snippet]
-  local line tags snippet=${1:-$SNIPPET}
+  local line tags snippet=${1:-$SNIPPET} codex_tag=codex-checkpoint
+  [ "$CODEX_PARK" -eq 0 ] || codex_tag=codex-park
   while IFS= read -r line || [ -n "$line" ]; do
     case "$line" in
       '{'*'} '*)
         tags=${line%%\} *}
         tags=${tags#\{}
-        case ",$tags," in *",$HARNESS,"*) ;; *) continue ;; esac
+        case ",$tags," in
+          *",$HARNESS,"*) ;;
+          *",$codex_tag,"*) [ "$HARNESS" = codex ] || continue ;;
+          *) continue ;;
+        esac
         line=${line#*\} }
         ;;
     esac
@@ -208,7 +224,11 @@ repair_line() {
       printf '%s%s\n' "$prefix" 'watcher supervision needs Stop-owned automatic recovery; inspect the hook registration and startup status before ending the turn.'
       ;;
     codex)
-      printf '%s%s%s%s\n' "$prefix" 'repair missing watcher supervision with a foreground checkpoint: bin/fm-watch-checkpoint.sh --seconds ' "$checkpoint_seconds" '.'
+      if [ "$CODEX_PARK" -eq 1 ]; then
+        printf '%s%s\n' "$prefix" 'watcher supervision is owned by the Codex asynchronous Stop park; inspect state/.codex-park.json and the native hook registration before ending blind.'
+      else
+        printf '%s%s%s%s\n' "$prefix" 'repair missing watcher supervision with a foreground checkpoint: bin/fm-watch-checkpoint.sh --seconds ' "$checkpoint_seconds" '.'
+      fi
       ;;
     droid)
       printf '%s%s%s%s\n' "$prefix" 'repair missing watcher supervision with one Droid tracked background job running bin/fm-watch-droid-background.sh; when completion notifications are unavailable or unreliable after restart, use the foreground checkpoint fallback: bin/fm-watch-checkpoint.sh --seconds ' "$droid_checkpoint_seconds" '.'
@@ -234,7 +254,13 @@ repair_line() {
       printf '%s%s\n' "$prefix" 'watcher supervision is owned by the stop-hook park; inspect the hook registration and watcher startup path before ending the turn.'
       ;;
     agy)
-      if [ -n "$HOST_SNIPPET" ]; then
+      if [ -e "$CONFIG/agy-async" ]; then
+        if [ -n "$HOST_SNIPPET" ]; then
+          printf '%s%s\n' "$prefix" 'supervision is owned by the Stop hook (.agents/hooks.json -> bin/fm-turnend-guard-agy.sh running the supervision host); inspect the hook registration and supervision host startup path before ending the turn.'
+        else
+          printf '%s%s\n' "$prefix" 'watcher supervision is owned by the Stop hook (.agents/hooks.json -> bin/fm-turnend-guard-agy.sh); inspect the hook registration and watcher startup path before ending the turn.'
+        fi
+      elif [ -n "$HOST_SNIPPET" ]; then
         printf '%s%s\n' "$prefix" 'supervision is owned by the Stop-hook park (.agents/hooks.json -> bin/fm-turnend-guard-agy.sh running the supervision host); inspect the hook registration and supervision host startup path before ending the turn.'
       else
         printf '%s%s\n' "$prefix" 'watcher supervision is owned by the Stop-hook park (.agents/hooks.json -> bin/fm-turnend-guard-agy.sh); inspect the hook registration and watcher startup path before ending the turn.'
@@ -252,7 +278,11 @@ ordinary_wake_line() {
       printf '%s\n' '- Ordinary wake: the Stop-owned auto-arm (bin/fm-claude-stop-autoarm.sh) already owns watcher continuity; drain and handle the wake, and do not arm another cycle yourself.'
       ;;
     codex)
-      printf '%s\n' '- Ordinary wake: take the next foreground bin/fm-watch-checkpoint.sh checkpoint as directed below.'
+      if [ "$CODEX_PARK" -eq 1 ]; then
+        printf '%s\n' '- Ordinary wake: the Codex Stop hook (bin/fm-codex-stop-park.sh) already owns watcher continuity; drain and handle the wake, and do not arm another cycle yourself.'
+      else
+        printf '%s\n' '- Ordinary wake: take the next foreground bin/fm-watch-checkpoint.sh checkpoint as directed below.'
+      fi
       ;;
     droid)
       printf '%s\n' '- Ordinary wake: drain and handle the completion wake, then re-arm exactly one Droid tracked background job running bin/fm-watch-droid-background.sh as directed below.'
@@ -273,7 +303,11 @@ ordinary_wake_line() {
       printf '%s\n' '- Ordinary wake: the stop-hook park (bin/fm-turnend-guard-cursor.sh) already owns watcher continuity; drain and handle the wake, and do not arm another cycle yourself.'
       ;;
     agy)
-      printf '%s\n' '- Ordinary wake: the Stop-hook park (bin/fm-turnend-guard-agy.sh) already owns watcher continuity; drain and handle the wake, and do not arm another cycle yourself.'
+      if [ -e "$CONFIG/agy-async" ]; then
+        printf '%s\n' '- Ordinary wake: the Stop hook (bin/fm-turnend-guard-agy.sh) already owns watcher continuity; drain and handle the wake, and do not arm another cycle yourself.'
+      else
+        printf '%s\n' '- Ordinary wake: the Stop-hook park (bin/fm-turnend-guard-agy.sh) already owns watcher continuity; drain and handle the wake, and do not arm another cycle yourself.'
+      fi
       ;;
     *)
       printf '%s\n' '- Ordinary wake: follow the continuation in the harness protocol below; do not use shell &.'
