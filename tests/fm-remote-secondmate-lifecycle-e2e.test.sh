@@ -254,7 +254,7 @@ case "${FM_FAKE_SSH_MODE:-normal}:$command_name:$command_rel" in
     printf 'target=00000001-0000-7000-8000-000000000002:00000002-0000-7000-8000-000000000003\n'
     printf 'rex_session_id=session:00000001-0000-7000-8000-000000000002\n'
     printf 'rex_server=tcp://127.0.0.1:7299\n'
-    printf 'harness=codex\n'
+    printf 'harness=droid\n'
     exit 0
     ;;
   launch-rex-mismatched-route:fm-remote-secondmate-control.sh:*)
@@ -264,7 +264,7 @@ case "${FM_FAKE_SSH_MODE:-normal}:$command_name:$command_rel" in
     printf 'target=99999999-0000-7000-8000-000000000009:00000002-0000-7000-8000-000000000003\n'
     printf 'rex_session_id=session:00000001-0000-7000-8000-000000000002\n'
     printf 'rex_server=unix:///tmp/fake-rex.sock\n'
-    printf 'harness=codex\n'
+    printf 'harness=droid\n'
     exit 0
     ;;
   provision-block-fail:fm-remote-home-provision.sh:*)
@@ -1645,7 +1645,10 @@ pass "remote secondmate backend selection is strict on both sides of the boundar
 
 # The remote host itself launches on rex: with no recorded endpoint (a
 # never-launched route) the remote control script runs the host-local spawn on
-# the remote's own rex server and both sides record the rex route.
+# the remote's own rex server and both sides record the rex route. These rex
+# legs launch codex, whose viewport the fake rex server models; the herdr legs
+# above cover the configured Droid launch.
+printf 'codex\n' > "$PARENT/config/secondmate-harness"
 install_remote_rex_fixture "$REMOTE_ROOT" "$REX_FAKE" "unix://$REX_FAKE/rex.sock" codex
 rm -f "$remote_route_meta"
 remote_env "$ROOT/bin/fm-spawn.sh" ios --secondmate --backend rex >/dev/null \
@@ -1786,6 +1789,7 @@ pass "rex retirement refuses server drift and unreadable or unreachable identity
 
 mv -f "$TMP_ROOT/remote-ios-before-rex.meta" "$remote_route_meta"
 mv -f "$TMP_ROOT/parent-ios-before-rex.meta" "$PARENT/state/ios.meta"
+printf 'droid default dynamic\n' > "$PARENT/config/secondmate-harness"
 pass "a remote secondmate may run on rex with strict route validation both ways"
 
 # Host loss never creates a local replacement. Remove both the published ledger

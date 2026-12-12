@@ -2846,7 +2846,7 @@ status_span_has_actionable() {  # <status-file> <start-offset>
 # FM_CREW_STATE_BIN lets tests stub the verdict. A caller that already read
 # that line passes it as [crew-state-line] so the read is not repeated.
 crew_state_class() {  # <id> [crew-state-line]
-  local id=$1 line state src event
+  local id=$1 line state src state_event
   [ -n "$id" ] || { printf 'none'; return; }
   if [ "$#" -ge 2 ]; then
     line=$2
@@ -2864,11 +2864,11 @@ crew_state_class() {  # <id> [crew-state-line]
     parked|done|blocked|failed)
       case "$line" in
         *" · event: "*)
-          event=${line##*" · event: "}
-          case "$event" in ''|*[!A-Za-z0-9_.:-]*) event= ;; esac
+          state_event=${line##*" · event: "}
+          case "$state_event" in ''|*[!A-Za-z0-9_.:-]*) state_event= ;; esac
           ;;
       esac
-      if [ -n "${event:-}" ]; then printf 'terminal:%s:%s' "$state" "$event"
+      if [ -n "${state_event:-}" ]; then printf 'terminal:%s:%s' "$state" "$state_event"
       else printf 'terminal:%s' "$state"
       fi
       return
