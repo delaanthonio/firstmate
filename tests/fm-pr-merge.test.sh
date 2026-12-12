@@ -5830,7 +5830,8 @@ test_required_producer_identity_survives_a_large_check_run_set() {
   mv "$case_dir/updated.json" "$case_dir/github-branch.json"
   jq -nc --arg head "$head" --arg pad "$(printf '%0500d' 0)" '
     {check_runs: ([range(300) | {name: "job-\(.)-\($pad)", app: {id: 42}, head_sha: $head}]
-      + [{name: "ci", app: {id: 15368}, head_sha: $head}])}' \
+      + [{name: "ci", app: {id: 15368}, head_sha: $head, status: "completed",
+          conclusion: "success", started_at: "2026-09-01T10:01:00Z"}])}' \
     > "$case_dir/github-runs.json"
   [ "$(jq -c '[.check_runs[] | {name, app: {id: .app.id}}]' "$case_dir/github-runs.json" | wc -c)" -gt 131072 ] \
     || fail "producer-large: the retained producer set must exceed one argument's 128 KB limit"

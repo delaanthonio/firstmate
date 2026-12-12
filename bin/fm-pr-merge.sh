@@ -1231,9 +1231,12 @@ EOF
   fi
   producers=$FM_PR_GITHUB_PRODUCERS
   # A required check pinned to a producing app is judged by that app's own runs
-  # at the head, so they join the rollup before the red and failed reads.
-  if ! check_json=$(printf '%s' "$json" | jq -c --argjson required "$FM_PR_GITHUB_REQUIRED" --argjson producers "$producers" '
-      if (.statusCheckRollup | type) != "array" then error("no check rollup") else . end
+  # at the head, so they join the rollup before the red and failed reads. The
+  # producer set reaches jq on stdin, never argv, which a large check set outgrows.
+  if ! check_json=$(printf '%s\n%s\n%s\n' "$json" "$FM_PR_GITHUB_REQUIRED" "$producers" | jq -nc '
+      input as $pr | input as $required | input as $producers
+      | $pr
+      | if (.statusCheckRollup | type) != "array" then error("no check rollup") else . end
       | .statusCheckRollup += [ $producers[] | . as $run
         | select(any($required[]; .context == $run.name and .app_id == $run.app.id))
         | {__typename: "CheckRun", name, app,

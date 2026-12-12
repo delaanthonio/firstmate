@@ -2887,6 +2887,17 @@ surface_terminal_pause_class() {  # <window> <task> <window-key> <hash> <dialog>
   surface_nonterminal_stale "$1" "$4" "$5" "$6"
 }
 
+# First alert for a tracked declared wait that authoritative state does not
+# confirm on a live agent. The declared-wait recheck answers first, so a due or
+# overdue wait surfaces once with its own reason (wake ends the cycle); when that
+# recheck would absorb, the unconfirmed wait still surfaces once, after which
+# its re-surface marker holds it to the pause cadence.
+surface_unconfirmed_pause() {  # <window> <task> <window-key> <hash>
+  handle_paused_stale "$1" "$2" "$4"
+  clear_pause_state "$3"
+  surface_nonterminal_stale "$1" "$4"
+}
+
 # The hash-scoped half of clear_pause_tracking: the stale suppressor, its wedge
 # timer, escalation count, and any cap markers that episode fired, and both
 # deferral chains the timer can take - the write- and validating-deferral
@@ -5228,8 +5239,7 @@ EOF
                 *)       if [ -e "$STATE/.paused-resurfaced-$key" ]; then
                            handle_paused_stale "$w" "$task" "$h"
                          else
-                           clear_pause_state "$key"
-                           surface_nonterminal_stale "$w" "$h"
+                           surface_unconfirmed_pause "$w" "$task" "$key" "$h"
                          fi ;;
               esac
             else

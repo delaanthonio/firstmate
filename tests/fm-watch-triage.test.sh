@@ -3989,8 +3989,12 @@ test_parked_gate_wake_skips_running_crewmate_owed_and_scout() {
   [ "$r" = quiet ] || fail "a running step woke as a parked gate: $(cat "$dir/watch.out")"
   r=$(gate_wake_round "$dir" 'state: parked · source: run-step · parked at review: 1 finding(s) · run: 01RUNA')
   [ "$r" = quiet ] || fail "a gate owed the crewmate itself woke as a human-owed gate: $(cat "$dir/watch.out")"
-  r=$(gate_wake_round "$dir" 'state: parked · source: run-step · parked at review: 1 finding(s) · ask-user: authority decision · run: 01RUNA')
-  [ "$r" = quiet ] || fail "a human-owed gate with no findings checksum woke: $(cat "$dir/watch.out")"
+  # A parked run step is a terminal crew state, so the pane's stale triage may
+  # surface it; the gate notice, which runs earlier in the same cycle, must not.
+  gate_wake_round "$dir" 'state: parked · source: run-step · parked at review: 1 finding(s) · ask-user: authority decision · run: 01RUNA' >/dev/null
+  if grep -F 'check: ask-user gate parked' "$dir/watch.out" >/dev/null || [ -e "$dir/state/.parked-gate-wake-gate-task" ]; then
+    fail "a human-owed gate with no findings checksum woke: $(cat "$dir/watch.out")"
+  fi
   dir=$(gate_wake_case gate-wake-scout 'working [at=1]: investigating' armed scout)
   r=$(gate_wake_round "$dir" "$(gate_verdict 01RUNA ci aaa111)")
   [ "$r" = quiet ] || fail "a scout woke as a parked ship gate: $(cat "$dir/watch.out")"

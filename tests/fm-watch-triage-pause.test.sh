@@ -1906,7 +1906,7 @@ test_declared_pause_absorbs_hash_churn() {
   printf 'window=%s\nkind=ship\n' "$window" > "$state/failed-held.meta"
   printf 'paused: waiting for the upstream release after validation failed\n' > "$state/failed-held.status"
   sig=$(seen_sig "$state/failed-held.status"); printf '%s' "$sig" > "$state/.seen-failed-held_status"
-  key=$(printf '%s' "$window" | tr ':/.' '___')
+  key=$(watch_window_key "$window")
   printf '%s' "$(hash_text "elapsed 00:01")" > "$state/.hash-$key"
   export FM_FAKE_CREW_STATE='state: paused · source: status-log · waiting for the upstream release after validation failed'
 
@@ -1937,7 +1937,7 @@ test_terminal_status_newer_than_pause_still_surfaces() {
   printf 'window=%s\nkind=ship\n' "$window" > "$state/paused-failed.meta"
   printf 'paused: waiting for upstream\nfailed: retry budget exhausted\n' > "$state/paused-failed.status"
   sig=$(seen_sig "$state/paused-failed.status"); printf '%s' "$sig" > "$state/.seen-paused-failed_status"
-  key=$(printf '%s' "$window" | tr ':/.' '___')
+  key=$(watch_window_key "$window")
   pane_hash=$(hash_text "idle after terminal failure")
   printf '%s' "$pane_hash" > "$state/.hash-$key"
   printf '1\n' > "$state/.count-$key"
@@ -1970,7 +1970,7 @@ test_unchanged_hash_terminal_run_newer_than_pause_surfaces_once() {
   [ "$(status_paused_until "$(status_declared_wait_line "$state/paused-run-failed.status")")" -gt "$(date +%s)" ] \
     || fail "fixture did not recover the unresolved future pause"
   sig=$(seen_sig "$state/paused-run-failed.status"); printf '%s' "$sig" > "$state/.seen-paused-run-failed_status"
-  key=$(printf '%s' "$window" | tr ':/.' '___')
+  key=$(watch_window_key "$window")
   pane_hash=$(hash_text "idle after terminal run failure")
   printf '%s' "$pane_hash" > "$state/.hash-$key"
   printf '%s' "$pane_hash" > "$state/.stale-$key"
@@ -2037,7 +2037,7 @@ test_changed_hash_terminal_event_surfaces_once() {
   [ "$(status_paused_until "$(status_declared_wait_line "$state/paused-changed-terminal.status")")" -gt "$(date +%s)" ] \
     || fail "fixture did not recover the unresolved future pause"
   sig=$(seen_sig "$state/paused-changed-terminal.status"); printf '%s' "$sig" > "$state/.seen-paused-changed-terminal_status"
-  key=$(printf '%s' "$window" | tr ':/.' '___')
+  key=$(watch_window_key "$window")
   pane_hash=$(hash_text "idle after changed-hash terminal failure")
   printf '%s' "$pane_hash" > "$state/.hash-$key"
   printf '%s' "$(hash_text "prior idle redraw")" > "$state/.stale-$key"
@@ -2081,7 +2081,7 @@ test_terminal_wake_append_failure_remains_retryable() {
   for event in 'run:05RUN:outcome:failed' ''; do
     dir=$(make_case "terminal-append-failure-${event:+identified}"); state="$dir/state"; fakebin="$dir/fakebin"
     [ "$(PATH="$fakebin:$PATH" command -v tmux)" = "$fakebin/tmux" ] || fail "terminal retry did not select its fake backend"
-    window=test:fm-terminal-retry; key=test_fm-terminal-retry
+    window=test:fm-terminal-retry; key=$(watch_window_key "$window")
     capture_file="$dir/pane.txt"; out="$dir/watch.out"
     printf 'idle after failure\n' > "$capture_file"
     printf 'window=%s\nkind=ship\n' "$window" > "$state/terminal-retry.meta"
@@ -2144,7 +2144,7 @@ test_same_run_later_done_transition_surfaces() {
   printf 'window=%s\nkind=ship\n' "$window" > "$state/paused-run-done.meta"
   printf 'paused: waiting for upstream\n' > "$state/paused-run-done.status"
   sig=$(seen_sig "$state/paused-run-done.status"); printf '%s' "$sig" > "$state/.seen-paused-run-done_status"
-  key=$(printf '%s' "$window" | tr ':/.' '___')
+  key=$(watch_window_key "$window")
   pane_hash=$(hash_text "idle after terminal run transition")
   printf '%s' "$pane_hash" > "$state/.hash-$key"
   printf '%s' "$pane_hash" > "$state/.stale-$key"
@@ -2185,7 +2185,7 @@ make_superseded_pause_case() {  # <name> <status-line> [armed|unarmed]
   printf 'window=%s\nkind=ship\nharness=grok\nbackend=tmux\n' "$window" > "$state/paused.meta"
   printf '%s\n' "$status_line" > "$state/paused.status"
   sig=$(seen_sig "$state/paused.status"); printf '%s' "$sig" > "$state/.seen-paused_status"
-  key=$(printf '%s' "$window" | tr ':/.' '___')
+  key=$(watch_window_key "$window")
   printf '%s' "$(hash_text 'idle at declared wait')" > "$state/.hash-$key"
   printf '1\n' > "$state/.count-$key"
   printf '%s\n' "$dir"
